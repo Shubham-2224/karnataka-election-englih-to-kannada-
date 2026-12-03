@@ -22,7 +22,7 @@
                     </svg>
                     CORELINE IT SOLUTIONS
                 </h1>
-                <p class="header-subtitle">Grid-Based PDF Processing with Vertical Extraction</p>
+                <p class="header-subtitle">Voter Roll PDF to Excel (English + Kannada)</p>
             </div>
         </header>
 
@@ -91,156 +91,138 @@
                 <div class="sidebar-section">
                     <h2 class="section-title">
                         <span class="step-number">4</span>
-                        Header/Footer
+                        Grid Configuration
                     </h2>
                     <div class="form-group">
-                        <label>Header Height (px)</label>
-                        <input type="number" id="skipHeaderHeight" value="80" min="0" class="input-field">
+                        <label>Rows</label>
+                        <input type="number" id="gridRows" value="10" min="1" class="input-field">
                     </div>
                     <div class="form-group">
-                        <label>Footer Height (px)</label>
-                        <input type="number" id="skipFooterHeight" value="60" min="0" class="input-field">
+                        <label>Columns</label>
+                        <input type="number" id="gridColumns" value="3" min="1" class="input-field">
                     </div>
-                    <button class="btn btn-secondary" id="btnShowSkipZones">
+                    <div style="display: flex; gap: 10px;">
+                        <button class="btn btn-primary" id="btnDrawGrid" style="flex: 1;">Draw Grid</button>
+                        <button class="btn btn-secondary" id="btnClearGrid" style="flex: 1;">Clear</button>
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h2 class="section-title">
+                        <span class="step-number">5</span>
+                        Cell Template <small style="font-weight: normal; opacity: .7;">(optional)</small>
+                    </h2>
+                    <p style="font-size: 12px; color: #6b7280; margin: 0 0 10px;">
+                        Fields are found automatically by their labels (Name, Father's/Husband's Name, House Number,
+                        Age, Gender). Draw boxes only for page-header fields or as a fallback for unusual layouts.
+                    </p>
+                    <div style="display: flex; gap: 10px; margin-bottom: 10px;">
+                        <button id="btnSaveTemplate" class="btn btn-success"
+                            style="flex: 1; font-size: 0.8rem; padding: 5px;">💾 Save Layout</button>
+                        <button id="btnLoadTemplate" class="btn btn-secondary"
+                            style="flex: 1; font-size: 0.8rem; padding: 5px;">📂 Load Layout</button>
+                        <input type="file" id="templateFileInput" accept="application/json,.json" hidden>
+                    </div>
+                    <div class="form-group">
+                        <label>Select Field to Draw</label>
+                        <select id="templateSelect" class="input-field">
+                            <option value="voterID">Voter ID (Blue)</option>
+                            <option value="photo">Photo (Green)</option>
+                            <option value="name">Name (Amber)</option>
+                            <option value="relativeName">Relative Name (Red)</option>
+                            <option value="houseNo">House No (Purple)</option>
+                            <option value="gender">Gender (Pink)</option>
+                            <option value="age">Age (Cyan)</option>
+                            <option value="serialNo">Serial No (Indigo)</option>
+                            <option value="assemblyNo">Assembly No (Teal)</option>
+                            <option value="relationType">Relation Type (Emerald)</option>
+                            <option value="boothCenter">Booth Center (Page Header)</option>
+                            <option value="boothAddress">Booth Address (Page Header)</option>
+                        </select>
+                    </div>
+                    <button class="btn btn-primary" id="btnTemplateMode">
+                        Enable Template Mode
+                    </button>
+                    <button class="btn btn-success" id="btnApplyTemplate" disabled>
+                        Apply Template
+                    </button>
+                    <div id="templateStatus" class="template-status hidden"></div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h2 class="section-title">
+                        <span class="step-number">6</span>
+                        Additional Details
+                    </h2>
+                    <div class="form-group">
+                        <label>Part No</label>
+                        <input type="text" id="prabhag" placeholder="Enter Part No" class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label>Booth No</label>
+                        <input type="text" id="boothNo" placeholder="Enter Booth No" class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label>Booth Name</label>
+                        <input type="text" id="boothName" placeholder="Enter Booth Name" class="input-field">
+                    </div>
+                    <div class="form-group">
+                        <label>Booth Name (Kannada)</label>
+                        <input type="text" id="boothNameKannada" placeholder="Enter Booth Name (Kannada)" class="input-field">
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h2 class="section-title">
+                        <span class="step-number">7</span>
+                        Extract Data
+                    </h2>
+                    <div class="form-group">
+                        <label>Performance Mode</label>
+                        <select id="performanceMode" class="input-field">
+                            <option value="fast">Fast (single pass)</option>
+                            <option value="balanced" selected>Balanced (recommended: re-checks doubtful text)</option>
+                            <option value="accurate">Accurate (re-checks every line)</option>
+                        </select>
+                    </div>
+                    <button class="btn btn-primary btn-large" id="btnExtract" disabled>
+                        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                        </svg>
+                        Extract Data
+                    </button>
+                    <div id="extractionProgress" class="hidden" style="margin-top: 12px;">
+                        <div style="height: 8px; background: #e5e7eb; border-radius: 4px; overflow: hidden;">
+                            <div id="extractionProgressBar" style="height: 100%; width: 0%; background: #3b82f6; transition: width .3s;"></div>
+                        </div>
+                        <div id="extractionProgressText" style="font-size: 12px; color: #6b7280; margin-top: 6px;"></div>
+                    </div>
+                    <div id="extractionStatus" class="extraction-status hidden"></div>
+                </div>
+                <div class="sidebar-section hidden" id="previewSection">
+                    <h2 class="section-title">
+                        <span class="step-number">8</span>
+                        Preview & Download
+                    </h2>
+                    <div class="extraction-summary" id="extractionSummary"></div>
+                    <button class="btn btn-secondary btn-large" id="btnPreview">
                         <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                 d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                 d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
                         </svg>
-                        Preview Skip Zones
+                        Preview Data
                     </button>
-                    <div class="sidebar-section">
-                        <h2 class="section-title">
-                            <span class="step-number">4</span>
-                            Grid Configuration
-                        </h2>
-                        <div class="form-group">
-                            <label>Rows</label>
-                            <input type="number" id="gridRows" value="10" min="1" class="input-field">
-                        </div>
-                        <div class="form-group">
-                            <label>Columns</label>
-                            <input type="number" id="gridColumns" value="3" min="1" class="input-field">
-                        </div>
-                        <div style="display: flex; gap: 10px;">
-                            <button class="btn btn-primary" id="btnDrawGrid" style="flex: 1;">Draw Grid</button>
-                            <button class="btn btn-secondary" id="btnClearGrid" style="flex: 1;">Clear</button>
-                        </div>
-                    </div>
-
-                    <div class="sidebar-section">
-                        <h2 class="section-title">
-                            <span class="step-number">5</span>
-                            Cell Template
-                        </h2>
-                        <div style="display: flex; gap: 10px; margin-bottom: 10px;">
-                            <button id="btnSaveTemplate" class="btn btn-success"
-                                style="flex: 1; font-size: 0.8rem; padding: 5px;">💾 Save</button>
-                            <button id="btnLoadTemplate" class="btn btn-secondary"
-                                style="flex: 1; font-size: 0.8rem; padding: 5px;">📂 Load</button>
-                        </div>
-                        <div class="form-group">
-                            <label>Select Field to Draw</label>
-                            <select id="templateSelect" class="input-field">
-                                <option value="voterID">Voter ID (Blue)</option>
-                                <option value="photo">Photo (Green)</option>
-                                <option value="name">Name (Amber)</option>
-                                <option value="relativeName">Relative Name (Red)</option>
-                                <option value="houseNo">House No (Purple)</option>
-                                <option value="gender">Gender (Pink)</option>
-                                <option value="age">Age (Cyan)</option>
-                                <option value="serialNo">Serial No (Indigo)</option>
-                                <option value="assemblyNo">Assembly No (Teal)</option>
-                                <option value="relationType">Relation Type (Emerald)</option>
-                                <option value="boothCenter">Booth Center (Page Header)</option>
-                                <option value="boothAddress">Booth Address (Page Header)</option>
-                            </select>
-                        </div>
-                        <button class="btn btn-primary" id="btnTemplateMode">
-                            Enable Template Mode
-                        </button>
-                        <button class="btn btn-success" id="btnApplyTemplate" disabled>
-                            Apply Template
-                        </button>
-                        <div id="templateStatus" class="template-status hidden"></div>
-                    </div>
-
-                    <div class="sidebar-section">
-                        <h2 class="section-title">
-                            <span class="step-number">6</span>
-                            Additional Details
-                        </h2>
-                        <div class="form-group">
-                            <label>Part No</label>
-                            <input type="text" id="prabhag" placeholder="Enter Part No" class="input-field">
-                        </div>
-                        <div class="form-group">
-                            <label>Booth No</label>
-                            <input type="text" id="boothNo" placeholder="Enter Booth No" class="input-field">
-                        </div>
-                        <div class="form-group">
-                            <label>Booth Name</label>
-                            <input type="text" id="boothName" placeholder="Enter Booth Name" class="input-field">
-                        </div>
-                        <div class="form-group">
-                            <label>Booth Name (Kannada)</label>
-                            <input type="text" id="boothNameKannada" placeholder="Enter Booth Name (Kannada)" class="input-field">
-                        </div>
-                    </div>
-
-                    <div class="sidebar-section">
-                        <h2 class="section-title">
-                            <span class="step-number">7</span>
-                            Extract Data
-                        </h2>
-                        <div class="form-group">
-                            <label>Performance Mode</label>
-                            <select id="performanceMode" class="input-field">
-                                <option value="fast">Fast (quickest, lower accuracy)</option>
-                                <option value="balanced" selected>Balanced (recommended)</option>
-                                <option value="accurate">Accurate (slowest, highest quality)</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label class="checkbox-label">
-                                <input type="checkbox" id="extractPhotos" checked>
-                                <span class="checkmark"></span>
-                                Extract Photos (saves time when unchecked)
-                            </label>
-                        </div>
-                        <button class="btn btn-primary btn-large" id="btnExtract" disabled>
-                            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                            </svg>
-                            Extract Vertically
-                        </button>
-                        <div id="extractionStatus" class="extraction-status hidden"></div>
-                    </div>
-                    <div class="sidebar-section hidden" id="previewSection">
-                        <h2 class="section-title">
-                            <span class="step-number">8</span>
-                            Preview & Download
-                        </h2>
-                        <div class="extraction-summary" id="extractionSummary"></div>
-                        <button class="btn btn-secondary btn-large" id="btnPreview">
-                            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                            </svg>
-                            Preview Data
-                        </button>
-                        <button class="btn btn-success btn-large" id="btnDownload" disabled>
-                            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                            </svg>
-                            Download Excel
-                        </button>
-                    </div>
+                    <button class="btn btn-success btn-large" id="btnDownload" disabled>
+                        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                        </svg>
+                        Download Excel
+                    </button>
+                </div>
             </aside>
 
             <!-- PDF Viewer -->
@@ -303,104 +285,6 @@
 
         <!-- Toast Notifications -->
         <div class="toast-container" id="toastContainer"></div>
-
-        <!-- Detection Table Modal -->
-        <div class="modal hidden" id="detectionModal">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h2>📊 Detection Results - Detailed View</h2>
-                    <button class="modal-close" id="btnCloseModal">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M6 18L18 6M6 6l12 12" />
-                        </svg>
-                    </button>
-                </div>
-                <div class="modal-body">
-                    <!-- Voter ID Table -->
-                    <div class="detection-table-section">
-                        <h3>🔷 Voter ID Boxes (<span id="voterIdCount">0</span>)</h3>
-                        <div class="table-wrapper">
-                            <table class="detection-table" id="voterIdTable">
-                                <thead>
-                                    <tr>
-                                        <th>#</th>
-                                        <th>Voter ID</th>
-                                        <th>X</th>
-                                        <th>Y</th>
-                                        <th>Width</th>
-                                        <th>Height</th>
-                                        <th>Confidence</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="voterIdTableBody">
-                                    <!-- Populated by JS -->
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <!-- Photo Table -->
-                    <div class="detection-table-section">
-                        <h3>📷 Photo Boxes (<span id="photoCount">0</span>)</h3>
-                        <div class="table-wrapper">
-                            <table class="detection-table" id="photoTable">
-                                <thead>
-                                    <tr>
-                                        <th>#</th>
-                                        <th>X</th>
-                                        <th>Y</th>
-                                        <th>Width</th>
-                                        <th>Height</th>
-                                        <th>Confidence</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="photoTableBody">
-                                    <!-- Populated by JS -->
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-
-                    <!-- Grid Info -->
-                    <div class="detection-table-section">
-                        <h3>📊 Grid Information</h3>
-                        <div class="grid-info-table">
-                            <table class="detection-table">
-                                <tbody>
-                                    <tr>
-                                        <td><strong>Grid Detected:</strong></td>
-                                        <td id="gridDetectedInfo">-</td>
-                                    </tr>
-                                    <tr>
-                                        <td><strong>Rows:</strong></td>
-                                        <td id="gridRowsInfo">-</td>
-                                    </tr>
-                                    <tr>
-                                        <td><strong>Columns:</strong></td>
-                                        <td id="gridColumnsInfo">-</td>
-                                    </tr>
-                                    <tr>
-                                        <td><strong>Grid Boundary:</strong></td>
-                                        <td id="gridBoundaryInfo">-</td>
-                                    </tr>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-                <div class="modal-footer">
-                    <button class="btn btn-secondary" id="btnExportDetectionModal">
-                        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                        </svg>
-                        Export as CSV
-                    </button>
-                    <button class="btn btn-primary" id="btnCloseModalFooter">Close</button>
-                </div>
-            </div>
-        </div>
     </div>
 
     <!-- Preview Modal -->
@@ -438,7 +322,7 @@
                                 <th>Booth Center (Kannada)</th>
                                 <th>Booth Address</th>
                                 <th>Booth Address (Kannada)</th>
-                                <th>Conf</th>
+                                <th>ID Conf</th>
                             </tr>
                         </thead>
                         <tbody id="previewTableBody">
@@ -464,7 +348,6 @@
     <script src="js/api.js"></script>
     <script src="js/pdfViewer.js"></script>
     <script src="js/gridOverlay.js"></script>
-    <script src="js/azureVisionIntegration.js"></script>
     <script src="js/app.js"></script>
 </body>
 

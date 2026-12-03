@@ -587,7 +587,7 @@ class GridOverlay {
      * to be scaled because they're drawn on the canvas at pdfScale.
      */
     getCellTemplate() {
-        if (!this.boxes.voterID) { // Minimum requirement
+        if (Object.keys(this.boxes).length === 0) { // boxes are optional
             return null;
         }
 

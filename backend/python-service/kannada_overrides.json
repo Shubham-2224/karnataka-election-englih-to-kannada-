@@ -1,0 +1,8 @@
+{
+  "_help": "Kannada spellings fixed by hand. Left side: the English word in small letters. Right side: the Kannada spelling you want. An entry here always wins over the automatic spelling. Save the file and run the extraction again - no restart needed.",
+  "devidas": "ದೇವಿದಾಸ್",
+  "puja": "ಪೂಜಾ",
+  "rita": "ರೀಟಾ",
+  "nita": "ನೀತಾ",
+  "mamta": "ಮಮತಾ"
+}

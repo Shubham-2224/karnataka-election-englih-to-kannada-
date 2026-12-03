@@ -12,13 +12,15 @@ from datetime import datetime, timedelta
 from werkzeug.utils import secure_filename
 from werkzeug.security import safe_join
 from uuid import uuid4
+from dotenv import load_dotenv
+
+# Load environment variables BEFORE importing the extractor, so TESSERACT_CMD,
+# OCR_WORKERS, TRANSLATION_ENABLED etc. from .env are seen by it.
+load_dotenv()
+
 from extractor import extract_grid_vertical
 from excel_generator import generate_excel
 from task_manager import task_manager
-from dotenv import load_dotenv
-
-# Load environment variables
-load_dotenv()
 
 # Configure Tesseract path early (critical for systemd services)
 try:
@@ -41,7 +43,10 @@ LOG_LEVEL = os.getenv('LOG_LEVEL', 'WARNING').upper()  # Default to WARNING (les
 ENABLE_CONSOLE_LOG = os.getenv('ENABLE_CONSOLE_LOG', 'False').lower() == 'true'
 
 # Only log to file by default (faster, less terminal clutter)
-handlers = [logging.FileHandler('app.log')]
+# Every path is anchored to this file's folder, so the server behaves the same
+# no matter which directory it is started from.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+handlers = [logging.FileHandler(os.path.join(BASE_DIR, 'app.log'))]
 if ENABLE_CONSOLE_LOG:
     handlers.append(logging.StreamHandler())
 
@@ -74,8 +79,8 @@ else:
     CORS(app, origins=ALLOWED_ORIGINS.split(','))
 
 # Configuration
-UPLOAD_FOLDER = 'uploads'
-OUTPUT_FOLDER = 'outputs'
+UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
+OUTPUT_FOLDER = os.path.join(BASE_DIR, 'outputs')
 ALLOWED_EXTENSIONS = {'pdf'}
 
 # Create necessary directories
@@ -95,6 +100,24 @@ extraction_results = {}  # {excelId: {'excelPath': path, 'recordsExtracted': cou
 
 # File retention period (in hours)
 FILE_RETENTION_HOURS = int(os.getenv('FILE_RETENTION_HOURS', '24'))
+
+# Optional access control: set API_KEYS=key1,key2 in .env to require a key on
+# every /api request (header "X-API-Key" or "?key=" for downloads).
+# Leave it unset for an open, local-network install.
+API_KEYS = {k.strip() for k in os.getenv('API_KEYS', '').split(',') if k.strip()}
+SERVER_PORT = int(os.getenv('PORT', '5000'))
+
+
+@app.before_request
+def require_api_key():
+    if not API_KEYS or request.method == 'OPTIONS':
+        return None
+    if not (request.path.startswith('/api/') or request.path == '/test-ocr'):
+        return None                      # frontend files and /health stay public
+    supplied = request.headers.get('X-API-Key') or request.args.get('key', '')
+    if supplied not in API_KEYS:
+        return jsonify({'success': False, 'error': 'Invalid or missing API key', 'error_code': 'UNAUTHORIZED'}), 401
+    return None
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -236,28 +259,6 @@ def validate_grid_config(config):
     except Exception as e:
         return False, f"Invalid configuration format: {str(e)}"
 
-def auto_propagate_grid(config):
-    """
-    Propagate grid and template settings from the first page to all pages.
-    Also handles dynamic header/footer detection setup.
-    """
-    try:
-        # Get base settings
-        grid = config.get('grid', {})
-        cell_template = config.get('cellTemplate', {})
-        page_template = config.get('pageTemplate', {})
-        
-        # Propagate settings if requested
-        if config.get('autoPropagate', False):
-            # This logic will be handled during extraction by applying the config globally
-            # But we can explicitely duplicate per-page overrides if needed
-            pass
-            
-        return config
-    except Exception as e:
-        print(f"Error in auto_propagate_grid: {e}")
-        return config
-
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint"""
@@ -281,7 +282,7 @@ def server_info():
         'hostname': socket.gethostname(),
         'private_ip': None,
         'public_ip': None,
-        'port': 5000
+        'port': SERVER_PORT
     }
     
     try:
@@ -595,266 +596,120 @@ def configure_extraction():
             'error': str(e)
         }), 500
 
+def _resolve_extraction_request():
+    """
+    Validate an extraction request and locate its PDF.
+    Returns (context, None) or (None, (json_response, status)).
+    """
+    data = request.get_json(silent=True) or {}
+    config_id = data.get('configId')
+    if not config_id:
+        return None, (jsonify({'success': False, 'error': 'configId is required'}), 400)
+
+    config = configurations.get(config_id)
+    if not config:
+        return None, (jsonify({'success': False, 'error': 'Configuration not found'}), 404)
+
+    file_id = config.get('fileId')
+    if not file_id:
+        return None, (jsonify({'success': False, 'error': 'fileId not found in configuration'}), 400)
+
+    file_info = uploaded_files.get(file_id)
+    if not file_info or not os.path.exists(file_info['filepath']):
+        return None, (jsonify({'success': False, 'error': 'PDF file not found. Please upload it again.'}), 404)
+
+    return {'config_id': config_id, 'config': config, 'file_id': file_id,
+            'pdf_path': file_info['filepath']}, None
+
+
+def _run_extraction(ctx, progress_cb=None):
+    """Extract, write the Excel file, clean up the PDF. Shared by the sync and async endpoints."""
+    result = extract_grid_vertical(None, ctx['config'], pdf_path=ctx['pdf_path'], progress_cb=progress_cb)
+    extracted_data = result['extracted_data']
+    stats = result.get('stats', {})
+
+    excel_id = str(uuid4())
+    excel_path = os.path.join(app.config['OUTPUT_FOLDER'], f"{excel_id}.xlsx")
+    generate_excel(extracted_data, excel_path)
+
+    extraction_results[excel_id] = {
+        'configId': ctx['config_id'],
+        'excelPath': excel_path,
+        'recordsExtracted': len(extracted_data),
+        'created_at': datetime.now(),
+        'stats': stats,
+    }
+
+    # The PDF is no longer needed once its data is extracted
+    try:
+        if os.path.exists(ctx['pdf_path']):
+            os.remove(ctx['pdf_path'])
+        uploaded_files.pop(ctx['file_id'], None)
+    except Exception as e:
+        logger.warning(f"Could not delete PDF file {ctx['pdf_path']}: {e}")
+
+    return {
+        'excelId': excel_id,
+        'recordsExtracted': len(extracted_data),
+        'extractedData': extracted_data,   # for the preview table
+        'stats': stats,
+    }
+
+
 @app.route('/api/extract-grid', methods=['POST'])
 def extract_grid():
     """
-    Extract voter data from PDF using grid configuration (SYNCHRONOUS)
-    For small PDFs (<10 pages). Use /api/extract-grid-async for larger files.
-    
-    Request:
-        - configId: Configuration ID
-    
-    Response:
-        - excelId: Unique Excel file identifier
-        - recordsExtracted: Number of records extracted
+    Extract voter data and wait for the result (SYNCHRONOUS).
+    Kept for scripts and small PDFs; the web page uses /api/extract-grid-async.
+
+    Request:  { configId }
+    Response: { excelId, recordsExtracted, extractedData, stats }
     """
     try:
-        data = request.get_json()
-        config_id = data.get('configId')
-        
-        if not config_id:
-            return jsonify({
-                'success': False,
-                'error': 'configId is required'
-            }), 400
-        
-        # Get configuration
-        config = configurations.get(config_id)
-        if not config:
-            return jsonify({
-                'success': False,
-                'error': 'Configuration not found'
-            }), 404
-        
-        # Get PDF file
-        file_id = config.get('fileId')
-        if not file_id:
-            return jsonify({
-                'success': False,
-                'error': 'fileId not found in configuration'
-            }), 400
-        
-        # FIXED: Get file info from dictionary
-        file_info = uploaded_files.get(file_id)
-        if not file_info:
-            return jsonify({
-                'success': False,
-                'error': 'PDF file not found'
-            }), 404
-        
-        pdf_path = file_info['filepath']
-        if not os.path.exists(pdf_path):
-            return jsonify({
-                'success': False,
-                'error': 'PDF file not found on disk'
-            }), 404
-        
-        # Read PDF bytes
-        with open(pdf_path, 'rb') as f:
-            pdf_bytes = f.read()
-        
-        logger.debug(f"Starting extraction with config: {config_id} for file: {file_id}")
-        
-        
-        # Extract data using grid configuration
-        # Pass pdf_path for optimized page-level processing
-        result = extract_grid_vertical(pdf_bytes, config, pdf_path=pdf_path)
-        
-        # Handle new format with stats or old format
-        if isinstance(result, dict) and 'extracted_data' in result:
-            # New format with stats
-            extracted_data = result['extracted_data']
-            extraction_stats = result.get('stats', {})
-        else:
-            # Old format - just a list
-            extracted_data = result
-            extraction_stats = {
-                'records_extracted': len(extracted_data),
-                'cells_processed': 0,
-                'cells_skipped': 0,
-                'extraction_time_seconds': 0
-            }
-        
-        # Only log summary, not detailed info
-        if extraction_stats.get('extraction_time_seconds'):
-            logger.debug(f"Extracted {len(extracted_data)} records in {extraction_stats['extraction_time_seconds']:.2f}s")
-        
-        # Generate Excel file
-        excel_id = str(uuid4())
-        excel_path = os.path.join(app.config['OUTPUT_FOLDER'], f"{excel_id}.xlsx")
-        
-        generate_excel(extracted_data, excel_path)
-        
-        # Store extraction result WITH stats
-        extraction_results[excel_id] = {
-            'configId': config_id,
-            'excelPath': excel_path,
-            'recordsExtracted': len(extracted_data),
-            'created_at': datetime.now(),
-            'stats': extraction_stats
-        }
-        
-        # Delete PDF file after successful extraction
-        try:
-            if os.path.exists(pdf_path):
-                os.remove(pdf_path)
-                logger.debug(f"Deleted PDF file after successful extraction: {pdf_path}")
-                # Remove from uploaded_files dictionary
-                if file_id in uploaded_files:
-                    del uploaded_files[file_id]
-        except Exception as e:
-            logger.warning(f"Could not delete PDF file {pdf_path}: {e}")
-        
-        # Delete Excel file after successful extraction (user can download it first via the download endpoint)
-        # Note: Excel will be available for download until manually deleted or cleaned up by retention policy
-        
-        return jsonify({
-            'success': True,
-            'excelId': excel_id,
-            'recordsExtracted': len(extracted_data),
-            'extractedData': extracted_data,  # Return for preview
-            'stats': extraction_stats,  # Include stats (time, etc.)
-            'status': 'completed',
-            'message': 'Extraction completed successfully'
-        })
-    
+        ctx, error = _resolve_extraction_request()
+        if error:
+            return error
+        payload = _run_extraction(ctx)
+        return jsonify({'success': True, 'status': 'completed',
+                        'message': 'Extraction completed successfully', **payload})
     except Exception as e:
         logger.error(f"Extraction error: {str(e)}", exc_info=True)
-        return jsonify({
-            'success': False,
-            'error': str(e),
-            'message': 'Extraction failed'
-        }), 500
+        return jsonify({'success': False, 'error': str(e), 'message': 'Extraction failed'}), 500
 
 
 @app.route('/api/extract-grid-async', methods=['POST'])
 def extract_grid_async():
     """
-    Extract voter data from PDF using grid configuration (ASYNCHRONOUS)
-    Recommended for large PDFs. Returns task ID for status tracking.
-    
-    Request:
-        - configId: Configuration ID
-    
-    Response:
-        - taskId: Task identifier for status polling
+    Start extraction in the background and return at once (ASYNCHRONOUS).
+    Poll /api/task-status/<taskId> for progress; the finished task's `result`
+    holds { excelId, recordsExtracted, extractedData, stats }.
+
+    Request:  { configId }
+    Response: { taskId }
     """
     try:
-        data = request.get_json()
-        config_id = data.get('configId')
-        
-        if not config_id:
-            return jsonify({
-                'success': False,
-                'error': 'configId is required'
-            }), 400
-        
-        # Get configuration
-        config = configurations.get(config_id)
-        if not config:
-            return jsonify({
-                'success': False,
-                'error': 'Configuration not found'
-            }), 404
-        
-        # Get PDF file
-        file_id = config.get('fileId')
-        if not file_id:
-            return jsonify({
-                'success': False,
-                'error': 'fileId not found in configuration'
-            }), 400
-        
-        file_info = uploaded_files.get(file_id)
-        if not file_info:
-            return jsonify({
-                'success': False,
-                'error': 'PDF file not found'
-            }), 404
-        
-        pdf_path = file_info['filepath']
-        if not os.path.exists(pdf_path):
-            return jsonify({
-                'success': False,
-                'error': 'PDF file not found on disk'
-            }), 404
-        
-        # Generate task ID
+        ctx, error = _resolve_extraction_request()
+        if error:
+            return error
+
+        task_manager.cleanup_old_tasks(max_age_hours=2)
         task_id = str(uuid4())
-        
-        # Submit background task
+
         def extraction_task():
-            try:
-                # Read PDF bytes
-                with open(pdf_path, 'rb') as f:
-                    pdf_bytes = f.read()
-                
-                logger.debug(f"Background extraction started: {task_id}")
-                
-                # Extract data
-                result = extract_grid_vertical(pdf_bytes, config, pdf_path=pdf_path)
-                
-                # Handle new format with stats or old format
-                if isinstance(result, dict) and 'extracted_data' in result:
-                    extracted_data = result['extracted_data']
-                else:
-                    extracted_data = result
-                
-                # Generate Excel file
-                excel_id = str(uuid4())
-                excel_path = os.path.join(app.config['OUTPUT_FOLDER'], f"{excel_id}.xlsx")
-                
-                generate_excel(extracted_data, excel_path)
-                
-                # Store result
-                extraction_results[excel_id] = {
-                    'configId': config_id,
-                    'excelPath': excel_path,
-                    'recordsExtracted': len(extracted_data),
-                    'created_at': datetime.now()
-                }
-                
-                # Delete PDF file after successful extraction
-                try:
-                    if os.path.exists(pdf_path):
-                        os.remove(pdf_path)
-                        logger.debug(f"Deleted PDF file after successful async extraction: {pdf_path}")
-                        # Remove from uploaded_files dictionary
-                        if file_id in uploaded_files:
-                            del uploaded_files[file_id]
-                except Exception as e:
-                    logger.warning(f"Could not delete PDF file {pdf_path}: {e}")
-                
-                # Note: Excel file will be cleaned up by retention policy or after download
-                
-                logger.debug(f"Background extraction completed: {task_id}, Excel: {excel_id}")
-                
-                return {
-                    'excelId': excel_id,
-                    'recordsExtracted': len(extracted_data)
-                }
-            
-            except Exception as e:
-                logger.error(f"Background extraction failed: {task_id} - {str(e)}", exc_info=True)
-                raise
-        
-        # Submit task
+            def progress(done, total, message):
+                percent = int(done * 95 / total) if total else 0   # last 5% = Kannada + Excel
+                task_manager.update_task_progress(task_id, percent, message)
+            return _run_extraction(ctx, progress_cb=progress)
+
         task_manager.submit_task(task_id, 'extraction', extraction_task)
-        
-        logger.debug(f"Async extraction submitted: {task_id} for config: {config_id}")
-        
         return jsonify({
             'success': True,
             'taskId': task_id,
-            'message': 'Extraction task submitted. Use /api/task-status/<taskId> to check progress.'
+            'message': 'Extraction started. Poll /api/task-status/<taskId> for progress.'
         })
-    
     except Exception as e:
         logger.error(f"Async extraction submission error: {str(e)}", exc_info=True)
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 
 @app.route('/api/task-status/<task_id>', methods=['GET'])
@@ -960,9 +815,9 @@ def download_excel(excel_id):
 def get_detection_results():
     """Get detection results for debugging"""
     return jsonify({
-        'uploaded_files': list(uploaded_files.keys()),
-        'configurations': list(configurations.keys()),
-        'extraction_results': list(extraction_results.keys())
+        'uploaded_files': len(uploaded_files),
+        'configurations': len(configurations),
+        'extraction_results': len(extraction_results)
     })
 
 @app.route('/test-ocr', methods=['POST'])
@@ -997,7 +852,7 @@ def test_ocr():
         image_clean = image_gray.point(lambda p: 255 if p > 160 else p)
         
         # Test OCR
-        text = pytesseract.image_to_string(image_clean, lang='eng+hin')
+        text = pytesseract.image_to_string(image_clean, lang=os.getenv('OCR_LANG', 'eng'))
         
         return jsonify({
             'success': True,
@@ -1014,7 +869,7 @@ def test_ocr():
 
 # Serve static files (frontend)
 # Calculate path: backend/python-service -> .. -> backend -> .. -> project root -> frontend
-FRONTEND_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'frontend'))
+FRONTEND_PATH = os.path.abspath(os.path.join(BASE_DIR, '..', '..', 'frontend'))
 
 @app.route('/')
 def index():
@@ -1047,21 +902,41 @@ if __name__ == '__main__':
     except:
         local_ip = "127.0.0.1"
 
+    # Refuse to start a second copy: on Windows two servers can share one port,
+    # and requests then land on either of them at random.
+    try:
+        with socket.create_connection(('127.0.0.1', SERVER_PORT), timeout=1):
+            already_running = True
+    except OSError:
+        already_running = False
+    if already_running:
+        print(f"""
+  ERROR: something is already running on port {SERVER_PORT}.
+  Close the other server window first (or stop its python.exe in Task Manager),
+  then start this one again. To use another port: set PORT=5001 in .env
+""")
+        raise SystemExit(1)
+
+    if not os.path.isfile(os.path.join(FRONTEND_PATH, 'index.html')):
+        print(f"  WARNING: frontend not found at {FRONTEND_PATH} - the web page will not load")
+
     # Minimal startup banner for faster loading
     print("""
 --------------------------------------------------
 |      Voter Extraction Service - Ready         |
 --------------------------------------------------
 
-  URL: http://localhost:5000  |  http://{ip}:5000
-  
+  URL: http://localhost:{port}  |  http://{ip}:{port}
+  API key required: {auth}
+
   [OK] Ready to process requests
-    """.format(ip=local_ip))
+    """.format(ip=local_ip, port=SERVER_PORT, auth='yes' if API_KEYS else 'no (set API_KEYS in .env to enable)'))
     
     # Suppress Flask startup messages for cleaner output
     import sys
     if not DEBUG_MODE:
-        sys.stdout = open('flask_startup.log', 'w')
-        sys.stderr = open('flask_startup.log', 'w')
+        startup_log = open(os.path.join(BASE_DIR, 'flask_startup.log'), 'w')
+        sys.stdout = startup_log
+        sys.stderr = startup_log
     
-    app.run(host='0.0.0.0', port=5000, debug=DEBUG_MODE, threaded=True)
+    app.run(host=os.getenv('HOST', '0.0.0.0'), port=SERVER_PORT, debug=DEBUG_MODE, threaded=True)

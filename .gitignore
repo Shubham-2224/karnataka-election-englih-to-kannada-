@@ -51,3 +51,9 @@ test_*.py
 # Logs
 *.log
 logs/
+
+# Marathi transliteration cache (rebuilt automatically)
+backend/python-service/translit_cache.json
+
+# Kannada transliteration cache (rebuilt automatically)
+backend/python-service/translit_cache_kn.json

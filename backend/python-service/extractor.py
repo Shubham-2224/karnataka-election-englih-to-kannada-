@@ -1,2071 +1,1356 @@
 """
-Enhanced Extractor - Grid-based extraction with local OCR
-Uses local Tesseract OCR for high-accuracy extraction
+Voter roll extractor - word based, built for speed.
+
+How a page is read
+------------------
+1. TEXT LAYER FIRST. If the PDF page carries real text (digital PDF or a
+   searchable scan) the words are taken straight from it. No rendering and no
+   OCR - a page takes a few milliseconds.
+2. ONE OCR PASS PER PAGE otherwise. The page is rendered once, at the
+   resolution of the scan that is embedded in it (never up-sampled to a huge
+   bitmap), and Tesseract reads the whole page in a single call. The result is
+   the same kind of word list a text layer gives.
+3. Words are dropped into the grid cells, grouped into lines and every field
+   is located by its LABEL ("Name :", "Father's Name:", "House Number :",
+   "Age :", "Gender :"). Names that wrap onto a second line are joined.
+   Drawn template boxes are optional and only used as a fallback.
+4. Only a cell that is still missing a field is OCR'd again on its own
+   (enlarged crop), so the slow path is paid just where it is needed.
+5. Kannada columns are produced once per unique word. The look-ups start
+   while the pages are still being read, so they add almost no waiting time.
+
+Pages are OCR'd in parallel (Tesseract runs as separate processes, driven by
+threads), so there is no multiprocessing start-up cost and no pickling.
 """
 
+import bisect
+import difflib
 import os
+import re
+import sys
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
-# PERFORMANCE OPTIMIZATION: Suppress verbose logging BEFORE imports
-os.environ['OMP_THREAD_LIMIT'] = '1'  # Limit Tesseract threads for better multiprocessing
-os.environ['GLOG_minloglevel'] = '3'  # Suppress PaddlePaddle C++ logs (0=INFO, 3=ERROR)
-os.environ['FLAGS_print_model_net_proto'] = '0'  # Don't print model proto
-os.environ['PADDLEOCR_SHOW_LOG'] = '0'  # Suppress PaddleOCR logs
+# One Tesseract thread per process: we parallelise across pages instead.
+os.environ.setdefault('OMP_THREAD_LIMIT', '1')
 
-# Memory optimization settings
-os.environ['PYTHONUNBUFFERED'] = '0'  # Reduce I/O buffering
-import gc  # Enable garbage collection control
+try:  # Windows consoles: never crash on a Kannada print
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+except Exception:
+    pass
 
 import fitz  # PyMuPDF
 import pytesseract
-import base64
-import io
 from PIL import Image
-import re
-from typing import Dict, List, Optional
-import multiprocessing as mp
-from functools import partial
-import time
 
-# Import advanced modules
-try:
-    from photo_processor import PhotoProcessor
-    PHOTO_PROCESSOR_AVAILABLE = True
-except ImportError:
-    PHOTO_PROCESSOR_AVAILABLE = False
-    pass  # Photo Processor optional
-
-try:
-    from box_detector import BoxDetector
-    BOX_DETECTOR_AVAILABLE = True
-except ImportError:
-    BOX_DETECTOR_AVAILABLE = False
-    pass  # Box Detector optional
-
-try:
-    from smart_detector import SmartDetector
-    SMART_DETECTOR_AVAILABLE = True
-except ImportError:
-    SMART_DETECTOR_AVAILABLE = False
-    pass  # Smart Detector optional
-    
 from translit_helper import TranslitHelper
 
-# Import 400 DPI OCR Processor
-try:
-    from ocr_processor_400dpi import OCRProcessor400DPI
-    OCR_400DPI_AVAILABLE = True
-except ImportError:
-    OCR_400DPI_AVAILABLE = False
-    pass  # 400 DPI OCR Processor optional
 
-# Configure Tesseract OCR path
-# Priority: 1. TESSERACT_CMD env var, 2. Auto-detect by OS
-tesseract_cmd_from_env = os.getenv('TESSERACT_CMD')
-if tesseract_cmd_from_env:
-    # Use explicitly set path from environment (important for systemd services)
-    pytesseract.pytesseract.tesseract_cmd = tesseract_cmd_from_env
-elif os.name == 'nt':  # Windows - auto-detect
-    possible_paths = [
-        r'C:\Program Files\Tesseract-OCR\tesseract.exe',
-        r'C:\Program Files (x86)\Tesseract-OCR\tesseract.exe',
-        r'C:\Tesseract-OCR\tesseract.exe',
-    ]
-    for path in possible_paths:
-        if os.path.exists(path):
-            pytesseract.pytesseract.tesseract_cmd = path
-            break
-else:
-    # Linux/Unix - try common locations if not in PATH
-    linux_paths = [
-        '/usr/bin/tesseract',
-        '/usr/local/bin/tesseract',
-        '/bin/tesseract'
-    ]
-    for path in linux_paths:
-        if os.path.exists(path):
-            pytesseract.pytesseract.tesseract_cmd = path
-            break
-
-# Initialize processors
-photo_processor = PhotoProcessor() if PHOTO_PROCESSOR_AVAILABLE else None
-box_detector = BoxDetector() if BOX_DETECTOR_AVAILABLE else None
-smart_detector = SmartDetector() if SMART_DETECTOR_AVAILABLE else None
-ocr_processor_400dpi = OCRProcessor400DPI() if OCR_400DPI_AVAILABLE else None
-
-# Pre-compile regex patterns for better performance
-EPIC_REGEX = re.compile(r'^[A-Z]{3}[0-9]{7}$')
-LOOSE_EPIC_REGEX = re.compile(r'^[A-Z]{2,4}[0-9]{6,8}$')
-DEVANAGARI_REGEX = re.compile(r'[\u0900-\u097F]')
-NUMBER_CLEANUP_REGEX = re.compile(r'[0-9,]+')
-
-# Constants for robust extraction (Global across Age/House/IDs)
-GLOBAL_OCR_DIGIT_MAP = {
-    'O': '0', 'D': '0', 'U': '0', 'Q': '0', 'V': '0',
-    'I': '1', 'L': '1', 'J': '1', '|': '1',
-    'Z': '2', 'A': '4', 'H': '4', 'Y': '4',
-    'S': '5', 'G': '6', 'T': '7', 'B': '8', 'E': '8', 'P': '9'
-}
-GLOBAL_DIGIT_TRANS = str.maketrans(''.join(GLOBAL_OCR_DIGIT_MAP.keys()), ''.join(GLOBAL_OCR_DIGIT_MAP.values()))
-
-# WATERMARK PROTECTION: Expanded list of watermark keywords to exclude from text layer
-WATERMARK_WORDS = {
-    'STATE', 'ELECTION', 'COMMISSION', 'INDIA', 'AVAILABLE', 'COUNCIL', 
-    'ASSEMBLY', 'ELECTORAL', 'ROLL', 'OF', 'BENGALURU', 'KARNATAKA', 
-    'BANGALORE', 'POLLING', 'STATION', 'PART', 'NO', 'SECTION', 'CENTRE',
-    'DETAILS', 'NAME', 'MOTHER', 'FATHER', 'HUSBAND', 'OTHER'
-}
-
-AGE_LABELS = ['AGE', 'VAYASSU', 'ವಯಸ್ಸು', 'VAY', 'VAYU', 'வயது', 'AAYU', 'UMR', 'வயது', 'ಉಯರಂ', 'वय', 'आयु', 'उम्र', 'A:', 'A-', 'AG:']
-HOUSE_LABELS = ['HOUSE', 'H.NO', 'H. NO', 'H NO', 'HS NO', 'H. NO.', 'ಮನೇ ಸಂಖ್ಯೇ', 'ಮನೆ ಸಂಖ್ಯೆ', 'ঘর নং', 'सदन संख्या']
-
-# Get CPU count for multiprocessing
-def get_cpu_count():
-    """Get optimal CPU count for multiprocessing - USE ALL CORES!"""
-    try:
-        cpu_count = mp.cpu_count()
-        # Use 100% of available CPUs for maximum speed
-        optimal_workers = max(1, cpu_count)
-        return optimal_workers
-    except:
-        return 4  # Fallback to 4 workers
-
-CPU_WORKERS = get_cpu_count()
-
-def _extract_text_fast(rect, page_words):
-    if not page_words: return ""
-    res = []
-    
-    # 🛡️ WATERMARK SUPPRESSION: Filter out watermark words while joining text layer words
-    for w in page_words:
-        w_cx = (w[0] + w[2]) / 2
-        w_cy = (w[1] + w[3]) / 2
-        
-        if rect.x0 <= w_cx <= rect.x1 and rect.y0 <= w_cy <= rect.y1:
-            w_text = w[4].strip().upper()
-            
-            # Skip common watermark tokens
-            if w_text in WATERMARK_WORDS:
-                continue
-                
-            # Skip long strings of "STATE ELECTION" variants
-            if len(w_text) > 5 and any(wm in w_text for wm in ['ELECTION', 'COMMISSION', 'ELECTORAL', 'AVAILABLE']):
-                continue
-                
-            res.append(w[4])
-            
-    return " ".join(res).strip()
-def _extract_cell_internal(page, page_num, cell_info, config, extraction_limits, processors, master_page_img=None, master_page_scale=None, page_words=None):
-    """
-    Internal function to process a cell given an open page and processors.
-    Refactored for page-level optimization.
-    """
-    try:
-        extraction_y_start, extraction_y_end = extraction_limits
-        
-        # Extract cell info
-        cell_x = cell_info['x']
-        cell_y = cell_info['y']
-        cell_width_actual = cell_info['width']
-        cell_height_actual = cell_info['height']
-        row = cell_info['row']
-        col = cell_info['col']
-        scale_x = cell_info['scale_x']
-        scale_y = cell_info['scale_y']
-        first_cell_width = cell_info.get('first_cell_width', cell_width_actual)
-        first_cell_height = cell_info.get('first_cell_height', cell_height_actual)
-        
-        # Skip if cell is COMPLETELY outside the extraction area (header/footer zone)
-        cell_bottom = cell_y + cell_height_actual
-        
-        # Skip only if cell is completely in header zone OR completely in footer zone
-        if cell_bottom <= extraction_y_start or cell_y >= extraction_y_end:
-            return None
-            
-        # Define full cell rect (REQUIRED for extraction logic)
-        cell_full_rect = fitz.Rect(
-            cell_x, cell_y, 
-            cell_x + cell_width_actual, 
-            cell_y + cell_height_actual
-        )
-        
-        # Get configuration
-        cell_template = config.get('cellTemplate', {})
-        voter_id_box = cell_template.get('voterIdBox', {})
-        photo_box = cell_template.get('photoBox', {})
-
-        # Cache performance settings
-        extract_photos = config.get('extractPhotos', True)
-        performance_mode = config.get('performanceMode', 'balanced')  # fast, balanced, accurate
-
-        # Get processors (only get photo processor if needed)
-        local_ocr_processor = processors.get('ocr')
-        local_photo_processor = processors.get('photo') if extract_photos else None
-        local_smart_detector = processors.get('smart')
-        
-        # Initialize variables to avoid NameErrors in skip logic
-        voter_id_text = ""
-        voter_id_confidence = 0.0
-        voter_id_method = "none"
-        photo_base64 = ""
-        voter_id_base64 = ""
-        cell_stats = {}
-
-        # CRITICAL OPTIMIZATION: Sub-index words for THIS cell ONLY (Maximum Performance)
-        local_cell_words = []
-        if page_words:
-            c_x0, c_y0, c_x1, c_y1 = cell_full_rect
-            # Expand slightly to handle slight digital layer misalignments
-            ex = 5
-            local_cell_words = [w for w in page_words if 
-                                (c_x0 - ex) <= (w[0]+w[2])/2 <= (c_x1 + ex) and 
-                                (c_y0 - ex) <= (w[1]+w[3])/2 <= (c_y1 + ex)]
-        
-        # STRATEGY 0: Try PDF Text Layer First (FASTEST & MOST ACCURATE!)
-        if voter_id_box:
-            try:
-                scaled_voter_id_x = voter_id_box.get('x', 0) * scale_x
-                scaled_voter_id_y = voter_id_box.get('y', 0) * scale_y
-                scaled_voter_id_width = voter_id_box.get('width', 200) * scale_x
-                scaled_voter_id_height = voter_id_box.get('height', 30) * scale_y
-                
-                # Add PADDING to the voter ID box to ensure no part is cut off (especially on misaligned scans)
-                padding_x = 5
-                padding_y = 2
-                
-                voter_id_rect = fitz.Rect(
-                    cell_x + scaled_voter_id_x - padding_x,
-                    cell_y + scaled_voter_id_y - padding_y,
-                    cell_x + scaled_voter_id_x + scaled_voter_id_width + padding_x,
-                    cell_y + scaled_voter_id_y + scaled_voter_id_height + padding_y
-                )
-                
-                # 📄 Strategy 0: High-Speed Digital Extraction (FASTEST!)
-                if local_cell_words:
-                    text_layer = _extract_text_fast(voter_id_rect, local_cell_words)
-                else:
-                    text_layer = page.get_text("text", clip=voter_id_rect).strip()
-                
-                if text_layer:
-                    # Clean and extract voter ID from text layer
-                    text_layer_clean = text_layer.upper().strip()
-                    # Remove watermarks surgically from the text stream
-                    watermarks = ['STATE ELECTION', 'COMMISSION', 'INDIA', 'AVAILABLE', 'COUNCIL', 'ASSEMBLY', 'ELECTORAL', 'ROLL']
-                    for wm in watermarks:
-                        text_layer_clean = re.sub(re.escape(wm), '', text_layer_clean, flags=re.IGNORECASE)
-                    
-                    text_layer_clean = re.sub(r'[^A-Z0-9]', '', text_layer_clean) 
-                    
-                    # Pattern Search (Strictly 3-7)
-                    voter_id_patterns = [r'\b([A-Z]{3}[0-9]{7})\b', r'\b([A-Z]{3}\s*[0-9]{7})\b', r'\b([A-Z]{2,4}[0-9]{6,8})\b']
-                    
-                    text_layer_voter_id = ""
-                    for pattern in voter_id_patterns:
-                        matches = re.findall(pattern, text_layer_clean)
-                        if matches:
-                            text_layer_voter_id = max(matches, key=len).replace(' ', '')
-                            break
-                    
-                    if text_layer_voter_id and len(text_layer_voter_id) >= 10:
-                        voter_id_text = text_layer_voter_id
-                        voter_id_confidence = 1.0
-                        voter_id_method = 'digital_voter_id_direct'
-                        cell_stats['pdf_text_layer'] = 1
-                    elif len(text_layer_clean) >= 9:
-                         voter_id_text = text_layer_clean[:13]
-                         voter_id_confidence = 0.5
-                         voter_id_method = 'digital_voter_id_partial'
-                
-            except Exception as e:
-                if VERBOSE_OCR_LOGS: print(f"      ⚠️ Digital layer error: {str(e)}")
-
-        # Strategy 1/2: USE MASTER IMAGE FOR CROP (NO REDUNDANT RENDERS)
-        if (not voter_id_text or len(voter_id_text.strip()) < 3 or voter_id_confidence < 0.6) and voter_id_box:
-            try:
-                # Calculate Crop Rect from Master Image (Already at 400dpi)
-                voter_id_crop = None
-                if master_page_img and master_page_scale:
-                    s = master_page_scale
-                    header_offset = extraction_limits[0] 
-                    left = int(voter_id_rect.x0 * s)
-                    top = int((voter_id_rect.y0 - header_offset) * s)
-                    right = int(voter_id_rect.x1 * s)
-                    bottom = int((voter_id_rect.y1 - header_offset) * s)
-                    
-                    # Bounds check
-                    left = max(0, min(master_page_img.width-1, left))
-                    top = max(0, min(master_page_img.height-1, top))
-                    right = max(left+1, min(master_page_img.width, right))
-                    bottom = max(top+1, min(master_page_img.height, bottom))
-                    
-                    voter_id_crop = master_page_img.crop((left, top, right, bottom))
-                    voter_id_method_tag = "master_crop"
-                else:
-                    # Fallback to local render only if master missing
-                    v_pix = page.get_pixmap(clip=voter_id_rect, dpi=400, alpha=False)
-                    voter_id_crop = Image.frombytes("RGB", [v_pix.width, v_pix.height], v_pix.samples)
-                    voter_id_method_tag = "local_render"
-
-                # Advance EPIC processing
-                if voter_id_crop and local_ocr_processor:
-                    result = local_ocr_processor.extract_epic_with_advanced_image_processing(
-                        image=voter_id_crop,
-                        pdf_page=None,
-                        rect=None
-                    )
-                    
-                    if result.get('confidence', 0) > voter_id_confidence:
-                        voter_id_text = result.get('voter_id', '')
-                        voter_id_confidence = result.get('confidence', 0.0)
-                        voter_id_method = f"{voter_id_method_tag}_{result.get('method', 'advanced')}"
-                        cell_stats['ocr_advanced_voter_id'] = 1
-                
-                # ULTRA-AGGRESSIVE FALLBACK: Only if still failed
-                if (not voter_id_text or voter_id_confidence < 0.6) and performance_mode != 'fast' and voter_id_crop:
-                     try:
-                         # Try multiple binarization thresholds on the crop we already have
-                         best_ultra_text = ""
-                         best_ultra_conf = 0.0
-                         
-                         for threshold in [128, 160]:
-                             bin_img = voter_id_crop.convert('L').point(lambda x: 0 if x < threshold else 255, '1')
-                             for psm in [7, 8]:
-                                 t_res = pytesseract.image_to_string(bin_img, lang='eng', config=f'--psm {psm} --oem 3').strip()
-                                 if t_res:
-                                     v_match = local_ocr_processor._validate_epic_format(t_res)
-                                     if v_match and v_match['confidence'] > best_ultra_conf:
-                                         best_ultra_conf = v_match['confidence']
-                                         best_ultra_text = v_match['epic']
-                             if best_ultra_conf > 0.9: break
-                         
-                         if best_ultra_text and best_ultra_conf > voter_id_confidence:
-                             voter_id_text = best_ultra_text
-                             voter_id_confidence = best_ultra_conf
-                             voter_id_method = 'ultra_aggressive_fallback'
-                     except: pass
-            except Exception as e:
-                if VERBOSE_OCR_LOGS: print(f"      ❌ OCR error: {str(e)}")
-
-        # Strategy 3: Smart Detection (Use Master Image)
-        if (not voter_id_text or voter_id_confidence < 0.6) and local_smart_detector:
-            try:
-                if master_page_img and master_page_scale:
-                    s = master_page_scale
-                    header_offset = extraction_limits[0]
-                    left = int(cell_x * s)
-                    top = int((cell_y - header_offset) * s)
-                    right = int((cell_x + cell_width_actual) * s)
-                    bottom = int((cell_y + cell_height_actual - header_offset) * s)
-                    cell_img = master_page_img.crop((left, top, right, bottom))
-                else:
-                    cell_rect = fitz.Rect(cell_x, cell_y, cell_x + cell_width_actual, cell_y + cell_height_actual)
-                    cell_pix = page.get_pixmap(clip=cell_rect, dpi=200, alpha=False)
-                    cell_img = Image.frombytes("RGB", [cell_pix.width, cell_pix.height], cell_pix.samples)
-                
-                smart_result = local_smart_detector.find_voter_id_in_cell(cell_img)
-                if smart_result['found'] and smart_result['confidence'] > voter_id_confidence:
-                    voter_id_text = smart_result['voter_id']
-                    voter_id_confidence = smart_result['confidence']
-                    voter_id_method = 'smart_detector'
-            except: pass
-        
-        # Strategy 4: Global Pattern Search Fallback (Digital Layer)
-        if not voter_id_text or len(voter_id_text) < 5:
-            try:
-                full_cell_text = page.get_text("text", clip=cell_full_rect).upper()
-                # Clean watermarks from full cell text too
-                for wm in ['STATE ELECTION', 'COMMISSION', 'INDIA', 'AVAILABLE', 'BENGALURU', 'KARNATAKA']:
-                    full_cell_text = full_cell_text.replace(wm, '')
-                
-                epic_patterns = [r'[A-Z]{3}[0-9]{7}', r'[A-Z]{2,4}[0-9]{6,8}']
-                for pattern in epic_patterns:
-                    matches = re.findall(pattern, full_cell_text)
-                    if matches:
-                        voter_id_text = matches[0].replace(' ', '')
-                        voter_id_confidence = 0.6
-                        voter_id_method = 'global_text_layer_fallback'
-                        break
-            except: pass
-        
-        # === PHOTO EXTRACTION REMOVED PER USER REQUEST ===
-        photo_base64 = ""
-        photo_quality = 0.0
-        photo_method = "none"
-        
-        # === FINAL VERIFICATION: HIGH-POWER TEXT LAYER MATCHING (99% ACCURACY) ===
-        # User requested maximum accuracy using CPU power to match PDF text layer with extracted data.
-        # OPTIMIZATION: Skip deep verification if we already have a 100% match from text layer
-        # This saves massive CPU time on digital PDFs
-        try:
-            # Define cell verify rect
-            cell_rect_verify = fitz.Rect(
-                cell_x, 
-                cell_y, 
-                cell_x + cell_width_actual, 
-                cell_y + cell_height_actual
-            )
-            
-            # ALWAYS perform deep verification for maximum integrity
-            # COMPUTE-OPTIMIZED CELL WORDS: Use pre-extracted cell words if available
-            if local_cell_words:
-                 cell_words = local_cell_words
-            else:
-                 cell_words = page.get_text("words", clip=cell_rect_verify)
-            
-            # Compile candidates with their metadata
-            candidates = []
-            
-            # Expected Voter ID location (relative to cell)
-            expected_x = cell_x + (voter_id_box.get('x', 0) * scale_x)
-            expected_y = cell_y + (voter_id_box.get('y', 0) * scale_y)
-            
-            # Standard Pattern for Voter ID - RELAXED for detection phase
-            voter_id_pattern = LOOSE_EPIC_REGEX
-            
-            for w in cell_words:
-                w_text = w[4].strip().upper()
-                w_x0, w_y0 = w[0], w[1]
-                
-                # Check for Voter ID patterns (Standard)
-                if voter_id_pattern.match(w_text):
-                    dist = ((w_x0 - expected_x)**2 + (w_y0 - expected_y)**2)**0.5
-                    candidates.append({'text': w_text, 'conf': 1.0, 'dist': dist, 'type': 'exact'})
-            
-            # Advanced Pattern Search: Concatenate adjacent words to handle split IDs
-            # Example: "UZZ" + "1234567" or "UZZ123" + "4567"
-            for i in range(len(cell_words)-1):
-                w1 = cell_words[i]
-                w2 = cell_words[i+1]
-                
-                # If words are physically close (same line approximation)
-                if abs(w1[1] - w2[1]) < 5 and abs(w2[0] - w1[2]) < 10:
-                    combined = (w1[4] + w2[4]).replace(' ', '').upper()
-                    if voter_id_pattern.match(combined):
-                        w_x0, w_y0 = w1[0], w1[1]
-                        dist = ((w_x0 - expected_x)**2 + (w_y0 - expected_y)**2)**0.5
-                        candidates.append({'text': combined, 'conf': 0.99, 'dist': dist, 'type': 'combined'})
-
-            if candidates:
-                # Sort by distance to expected location (Primary sorting)
-                candidates.sort(key=lambda x: x['dist'])
-                
-                best_match = candidates[0]['text']
-                match_type = candidates[0]['type']
-                match_dist = candidates[0]['dist']
-                
-                if VERBOSE_OCR_LOGS:
-                    print(f"      🛡️  Deep Verify Found: {best_match} (dist={match_dist:.1f}, type={match_type})")
-                
-                # LOGIC: Text Layer is the Ground Truth (99% Accuracy Source)
-                current_nospaces = voter_id_text.replace(' ', '').strip().upper() if voter_id_text else ""
-                
-                # If we found a text layer match that looks like a Voter ID, use it.
-                # STRICTER TOLERANCE: Reduced from 200 to 75 to ensure we don't accidentally pick a neighbor's ID
-                # This ensures "5 is 5" and "6 is 6" by verifying we are looking at the EXACT right text element.
-                if match_dist < 75:
-                    if best_match != current_nospaces:
-                        if current_nospaces:
-                             print(f"      ⚠️  MISMATCH DETECTED. Starting Step-by-Step Digit Check:")
-                             
-                             # Compare Digit by Digit
-                             max_len = max(len(best_match), len(current_nospaces))
-                             txt_padded = best_match.ljust(max_len)
-                             ocr_padded = current_nospaces.ljust(max_len)
-                             
-                             for i in range(max_len):
-                                 c_txt = txt_padded[i]
-                                 c_ocr = ocr_padded[i]
-                                 
-                                 if c_txt != c_ocr:
-                                     print(f"         Step {i+1}: OCR '{c_ocr}' != Text '{c_txt}' -> ENFORCING Text Layer '{c_txt}'")
-                                     if (c_ocr == '6' and c_txt == '5') or (c_ocr == '5' and c_txt == '6'):
-                                         print(f"                  🛡️  CRITICAL FIX: 5/6 Ambiguity Resolved. Strictly using '{c_txt}'")
-                             
-                             print(f"      ✅ CORRECTION COMPLETE: Replaced '{current_nospaces}' with '{best_match}'")
-                        else:
-                             print(f"      ✅ RECOVERY: Found '{best_match}' from TextLayer")
-                        
-                        voter_id_text = best_match
-                        voter_id_confidence = 1.0
-                        voter_id_method = f'text_layer_deep_{match_type}'
-                        cell_stats[f'text_layer_deep_{match_type}'] = 1
-                    else:
-                        print(f"      ✨ PERFECT INTEGRITY: '{best_match}' is identical in OCR and Text Layer.")
-                        voter_id_confidence = 1.0
-                else:
-                    print(f"      ⚠️  Ignored Text Layer match (too far: {match_dist:.1f}px) - Risk of mismatch")
-            
-            else:
-                 pass # No text layer candidate found
-                 
-        except Exception as e:
-            print(f"      ⚠️  Deep Verification Error: {str(e)}")
-
-        # Clean voter ID (STRICT ABC1234567 REQUIREMENT)
-        if voter_id_text:
-            # Normalize: Uppercase and remove ALL punctuations/spaces
-            voter_id_text = re.sub(r'[^A-Z0-9]', '', voter_id_text.upper())
-            
-            # User Requirement: Strictly ABC1234567 (10 chars, 3 alpha + 7 digits)
-            if len(voter_id_text) >= 9:
-                # Truncate or pad if slightly off
-                if len(voter_id_text) > 10:
-                     voter_id_text = voter_id_text[:10]
-                
-                # If we have 10 chars, strictly enforce the 3-7 pattern
-                if len(voter_id_text) == 10:
-                    prefix = voter_id_text[:3]
-                    suffix = voter_id_text[3:]
-                    
-                    # Force prefix to be alphabetic
-                    prefix = prefix.replace('0', 'O').replace('1', 'I').replace('2', 'Z').replace('5', 'S').replace('8', 'B')
-                    # Remove any remaining digits in prefix if possible
-                    prefix = re.sub(r'[0-9]', 'O', prefix) 
-                    
-                    # Force suffix to be numeric
-                    suffix = suffix.replace('O', '0').replace('I', '1').replace('L', '1').replace('S', '5').replace('G', '6').replace('B', '8').replace('Z', '2').replace('Q', '0')
-                    # Remove any remaining letters in suffix if possible
-                    suffix = re.sub(r'[A-Z]', '0', suffix)
-                    
-                    voter_id_text = prefix + suffix
-            
-            # Additional fallback for extremely long merged strings
-            elif len(voter_id_text) > 15:
-                # Find best EPIC match within the blob
-                epic_matches = re.findall(r'[A-Z]{3}[0-9]{7}', voter_id_text)
-                if epic_matches:
-                    voter_id_text = epic_matches[0]
-                else:
-                    voter_id_text = voter_id_text[:10]
-        
-        # DEBUG: Log raw voter ID for troubleshooting
-        print(f"      🔍 DEBUG Page {page_num+1}, Row {row+1}, Col {col+1}:")
-        print(f"         Raw Voter ID: '{voter_id_text}'")
-        print(f"         Voter ID Length: {len(voter_id_text) if voter_id_text else 0}")
-        print(f"         Voter ID Confidence: {voter_id_confidence:.2f}")
-        print(f"         Has Photo: {bool(photo_base64 and len(photo_base64) > 0)}")
-        
-        # Skip logic - Initialized to False (Check mandatory fields at the end)
-        should_skip = False
-        skip_reason = ""
-        
-        # Check for photo (Still useful for logging)
-        has_photo = photo_base64 and len(photo_base64) > 0
-        
-        # Determine if we have a valid voter ID
-        has_valid_voter_id = False
-        if voter_id_text and len(voter_id_text.strip()) >= 5:
-             has_valid_voter_id = True
-             print(f"         ✓ Voter ID found: '{voter_id_text}'")
-        else:
-             print(f"         ✗ No valid voter ID found")
-             if not voter_id_text:
-                 voter_id_text = ""
-        
-        # Log the decision to proceed with full extraction for evaluation
-        voter_id_display = voter_id_text[:20] if voter_id_text else "[No ID]"
-        photo_status = "Yes" if has_photo else "No"
-        print(f"      📝 Evaluating Page {page_num+1}, Row {row+1}, Col {col+1}: VoterID='{voter_id_display}', Photo={photo_status}")
-        
-        # === EXTRACT FULL MARATHI TEXT ===
-        # Try to get text from PDF text layer first (for digital PDFs)
-        full_text = ""
-        text_method = "none"
-        
-        try:
-            # cell_full_rect already defined at start of card
-            
-            # 1. Try PDF Text Layer (HIGH SPEED PRIORITY)
-            if local_cell_words:
-                text_layer_content = _extract_text_fast(cell_full_rect, local_cell_words)
-            else:
-                text_layer_content = page.get_text("text", clip=cell_full_rect).strip()
-            
-            # Lower thresholds for trusting the text layer (even 1 character might be a serial no)
-            english_chars = len(re.findall(r'[A-Za-z0-9]', text_layer_content))
-            
-            # Check if text layer has meaningful content
-            if english_chars > 2 or len(text_layer_content) > 5:
-                # Digital PDF found! (More accurate than OCR)
-                print(f"      📝 Text Layer found. Using Text Layer.")
-                full_text = text_layer_content
-                text_method = "pdf_text_layer"
-            
-            else:
-                # Scanned PDF or broken text layer -> Use OCR
-                print(f"      📄 No digital text found. Using Intelligent OCR...")
-                
-                if local_ocr_processor:
-                    if master_page_img and master_page_scale:
-                         s = master_page_scale
-                         header_offset = extraction_limits[0]
-                         left = int(cell_full_rect.x0 * s)
-                         top = int((cell_full_rect.y0 - header_offset) * s)
-                         right = int(cell_full_rect.x1 * s)
-                         bottom = int((cell_full_rect.y1 - header_offset) * s)
-                         cell_full_crop = master_page_img.crop((max(0,left), max(0,top), right, bottom))
-                    else:
-                         cell_full_pix = page.get_pixmap(clip=cell_full_rect, dpi=400, alpha=False)
-                         cell_full_crop = Image.frombytes("RGB", [cell_full_pix.width, cell_full_pix.height], cell_full_pix.samples)
-
-                    res = local_ocr_processor.extract_full_cell_text(image=cell_full_crop, force_marathi=False)
-                    full_text = res.get('text', '')
-                    text_method = res.get('method', 'ocr_master_cell')
-        
-        except Exception as e:
-            print(f"      ⚠️  Text Extraction Error: {str(e)}")
-            
-        # === EXTRACT ADDITIONAL FIELDS ===
-        additional_fields = {}
-        fields_config = cell_template.get('fields', {})
-        
-        if local_ocr_processor and fields_config:
-            # Redundant rendering removed - using master_page_img in field loop
-            pass
-
-            for field_key, field_box in fields_config.items():
-                if field_key in ['voterID', 'photo']: continue
-                
-                try:
-                    f_x = field_box.get('x', 0) * scale_x
-                    f_y = field_box.get('y', 0) * scale_y
-                    f_w = field_box.get('width', 0) * scale_x
-                    f_h = field_box.get('height', 0) * scale_y
-                    
-                    key_lower = field_key.lower()
-                    
-                    # 1. SPECIAL PADDING FOR ALPHA FIELDS (Better for misalignment)
-                    if any(k in key_lower for k in ['name', 'relative']):
-                        field_rect = fitz.Rect(
-                            cell_x + f_x - 10,  # More left padding for long names
-                            cell_y + f_y - 3, 
-                            cell_x + f_x + f_w + 10, # More right padding
-                            cell_y + f_y + f_h + 3
-                        )
-                    elif any(k in key_lower for k in ['age', 'gender']):
-                        field_rect = fitz.Rect(
-                            cell_x + f_x - 5, 
-                            cell_y + f_y - 2, 
-                            cell_x + f_x + f_w + 5, 
-                            cell_y + f_y + f_h + 2
-                        )
-                    else:
-                        field_rect = fitz.Rect(cell_x + f_x, cell_y + f_y, cell_x + f_x + f_w, cell_y + f_y + f_h)
-                    
-                    # Strategy for High Speed & Accuracy: Robust Digital Text Extraction
-                    use_layer_text = False
-                    clean_val = ""
-                    raw_text = ""
-                    field_res = {}
-
-                    try:
-                        # HIGH-SPEED DIGITAL PATH: Logic for text layer extraction
-                        layer_rect = fitz.Rect(field_rect.x0 - 5, field_rect.y0 - 2, field_rect.x1 + 5, field_rect.y1 + 2)
-                        if local_cell_words:
-                            layer_text = _extract_text_fast(layer_rect, local_cell_words)
-                        else:
-                            layer_text = page.get_text("text", clip=layer_rect).strip()
-                        
-                        if layer_text and len(layer_text) >= 2:
-                            # 🛡️ CLEAN WATERMARKS (USER REQUEST: EXTREME CLEANLINESS)
-                            # Removing common watermark artifacts directly from text layer
-                            watermarks = ['STATE ELECTION', 'COMMISSION', 'INDIA', 'AVAILABLE', 'COUNCIL', 'ASSEMBLY', 'ELECTORAL', 'ROLL', 'BENGALURU', 'KARNATAKA']
-                            clean_layer = layer_text
-                            for wm in watermarks:
-                                clean_layer = re.sub(re.escape(wm), '', clean_layer, flags=re.IGNORECASE).strip()
-                            
-                            if clean_layer and len(clean_layer) >= 1:
-                                clean_val = clean_layer
-                                raw_text = clean_layer
-                                field_res = {'method': 'text_layer_optimized', 'text': clean_layer, 'raw_text': clean_layer}
-                                use_layer_text = True
-                    except: pass
-
-                    if not use_layer_text:
-                        # 🖼️ OCR Path - USE MASTER IMAGE CROP (ZERO RENDERING DELAY)
-                        if master_page_img and master_page_scale:
-                            s = master_page_scale
-                            header_offset = extraction_limits[0] 
-                            left = int(field_rect.x0 * s)
-                            top = int((field_rect.y0 - header_offset) * s)
-                            right = int(field_rect.x1 * s)
-                            bottom = int((field_rect.y1 - header_offset) * s)
-                            
-                            left, top = max(0, left), max(0, top)
-                            crop_img = master_page_img.crop((left, top, right, bottom))
-                        else:
-                            field_pix = page.get_pixmap(clip=field_rect, dpi=400, alpha=False)
-                            crop_img = Image.frombytes("RGB", [field_pix.width, field_pix.height], field_pix.samples)
-                        
-                        field_res = local_ocr_processor.extract_full_cell_text(image=crop_img, force_marathi=False)
-                        raw_text = field_res.get('raw_text', '').strip()
-                        clean_val = field_res.get('text', '').strip()
-                    
-                    if not clean_val:
-                        clean_val = raw_text or ""
-                                  # === FIELD CLEANING ===
-                    if 'name' in key_lower:
-                        is_rel = 'relative' in key_lower
-                        
-                        if is_rel:
-                            # 1. ENHANCED RELATIVE NAME EXTRACTION: Split by Colon (User Requested)
-                            curr_val = clean_val if clean_val else raw_text
-                            
-                            if ':' in curr_val:
-                                # Use the LAST colon to ensure we only get the actual Name (User Requested)
-                                parts = curr_val.rsplit(':', 1)
-                                rel_type_part = parts[0].strip()
-                                name_part = parts[1].strip()
-                                
-                                # Sanitize only the name part
-                                finalized_name = TranslitHelper.sanitize_name(name_part, is_relative=True)
-                                
-                                additional_fields['relativeName'] = finalized_name
-                                additional_fields['relativeNameEnglish'] = finalized_name
-                                additional_fields['relativeNameKannada'] = TranslitHelper.translate_to_kannada(finalized_name)
-                                
-                                # Strictly map to H, F, M, O based on the part before colon
-                                additional_fields['relationType'] = TranslitHelper.map_relation_type(rel_type_part)
-                            else:
-                                # Standard Fallback
-                                clean_val = TranslitHelper.sanitize_name(clean_val, is_relative=True)
-                                additional_fields['relativeName'] = clean_val
-                                additional_fields['relativeNameEnglish'] = clean_val
-                                additional_fields['relativeNameKannada'] = TranslitHelper.translate_to_kannada(clean_val)
-                                # Try to get relation type from full text
-                                additional_fields['relationType'] = TranslitHelper.map_relation_type(raw_text)
-                        
-                        else:
-                            # Primary Name
-                            clean_val = TranslitHelper.sanitize_name(clean_val, is_relative=False)
-                            additional_fields['name'] = clean_val
-                            additional_fields['nameEnglish'] = clean_val
-                            additional_fields['nameKannada'] = TranslitHelper.translate_to_kannada(clean_val)
-
-                    elif 'age' in key_lower:
-                        # AGGRESSIVE AGE EXTRACTION (USER REQUEST: PERFECT EXTRACTION)
-                        # Phase 1: Robust cleaning of the specific field box
-                        val = clean_val.strip().upper()
-                        # Advanced digit mapping for common OCR misreads
-                        digit_map = {
-                            'O': '0', 'D': '0', 'U': '0', 'Q': '0',
-                            'I': '1', 'L': '1', 'J': '1', 'T': '7',
-                            'Z': '2', 'A': '4', 'E': '8', 'G': '6', 'B': '8',
-                            'S': '5', 'V': '0', 'H': '4', 'Y': '4', 'M': '1'
-                        }
-                        for k, v in digit_map.items():
-                            val = val.replace(k, v)
-                        
-                        # Find all digit sequences
-                        potential_ages = re.findall(r'\d+', val)
-                        
-                        # Phase 2: Fallback to raw text if clean_val failed
-                        if not potential_ages:
-                            val_raw = raw_text.strip().upper()
-                            for k, v in digit_map.items():
-                                val_raw = val_raw.replace(k, v)
-                            potential_ages = re.findall(r'\d+', val_raw)
-                        
-                        # Phase 3: Aggressive Fallback to Full Cell Text (Handles Misalignment)
-                        # This is the "Safety Net" for 99% accuracy
-                        age_val = ""
-                        
-                        # Labels for Age in multiple languages with fuzzy patterns
-                        age_labels = ['AGE', 'VAYASSU', 'ವಯಸ್ಸು', 'VAY', 'VAYU', 'வயದು', 'AAYU', 'UMR', 'வயது', 'ಉಯರಂ', 'वय', 'आयु', 'उम्र', 'A:', 'A-', 'AG:']
-                        
-                        # Helper to search for age in a blob
-                        def find_age_contextual(blob):
-                            if not blob: return ""
-                            blob_norm = TranslitHelper.normalize_digits(blob).upper().translate(GLOBAL_DIGIT_TRANS)
-                            blob_search = re.sub(r'[^A-Z0-9\s\:\-\.\|]', ' ', blob_norm)
-                            for label in AGE_LABELS:
-                                pattern = re.escape(label) + r'[\s\:\-\.\|]*(\d+(?:\s*\d+)*)'
-                                matches = re.findall(pattern, blob_search)
-                                if matches:
-                                    for m in reversed(matches):
-                                        m_clean = m.replace(' ', '')
-                                        try:
-                                            if m_clean and 18 <= int(m_clean) <= 110: return m_clean
-                                        except: continue
-                            return ""
-
-                        age_val = find_age_contextual(clean_val) or find_age_contextual(raw_text)
-                        if not age_val and local_cell_words:
-                            age_val = find_age_contextual(_extract_text_fast(cell_full_rect, local_cell_words))
-                        if not age_val: age_val = find_age_contextual(full_text)
-                            
-                        # Fallback & Last Resort
-                        if not age_val:
-                            # 1. Join fragments
-                            v_cl = clean_val.upper().translate(GLOBAL_DIGIT_TRANS)
-                            seqs = re.findall(r'\d+', v_cl)
-                            if not seqs: seqs = re.findall(r'\d+', raw_text.upper().translate(GLOBAL_DIGIT_TRANS))
-                            if len(seqs) >= 2 and all(len(p) == 1 for p in seqs[:2]):
-                                seqs = [seqs[0] + seqs[1]] + seqs[2:]
-                            
-                            normalized = [TranslitHelper.normalize_digits(n).translate(GLOBAL_DIGIT_TRANS) for n in seqs]
-                            plausible = [n for n in normalized if n.isdigit() and 18 <= int(n) <= 110]
-                            if plausible: age_val = plausible[-1]
-                        
-                        if not age_val:
-                            blobs = [full_text, _extract_text_fast(cell_full_rect, local_cell_words) if local_cell_words else ""]
-                            for blob in blobs:
-                                nums = re.findall(r'\d+', TranslitHelper.normalize_digits(blob).translate(GLOBAL_DIGIT_TRANS))
-                                candidates = [n for n in nums if 18 <= int(n) <= 110]
-                                if candidates:
-                                    h_no = str(additional_fields.get('houseNo', ''))
-                                    for c in reversed(candidates):
-                                        if c != h_no:
-                                            age_val = c
-                                            break
-                                    if age_val: break
-                                    age_val = candidates[-1]
-                                    break
-
-                        # Final Integer Output
-                        final_age = ""
-                        if age_val:
-                            numeric = re.sub(r'[^0-9]', '', age_val)
-                            try:
-                                v = int(numeric)
-                                if 18 <= v <= 110: final_age = str(v)
-                                elif v > 110 and 18 <= int(numeric[-2:]) <= 110: final_age = str(int(numeric[-2:]))
-                            except: pass
-                        additional_fields['age'] = final_age
-
-                    elif 'gender' in key_lower:
-                        # Use enhanced map_gender which handles F/M shortcuts
-                        g = TranslitHelper.map_gender(clean_val)
-                        if not g: g = TranslitHelper.map_gender(raw_text)
-                        
-                        additional_fields['gender'] = g
-                        additional_fields['genderEnglish'] = g
-                        additional_fields['genderKannada'] = TranslitHelper.translate_to_kannada(g)
-
-                    elif any(k in key_lower for k in ['booth', 'center', 'address', 'station']):
-                        clean_val = TranslitHelper.clean_booth_info(clean_val)
-                        if 'address' in key_lower:
-                            additional_fields['boothAddress'] = clean_val
-                            additional_fields['boothAddressEnglish'] = clean_val
-                            additional_fields['boothAddressKannada'] = TranslitHelper.translate_to_kannada(clean_val)
-                        else:
-                            additional_fields['boothCenter'] = clean_val
-                            additional_fields['boothCenterEnglish'] = clean_val
-                            additional_fields['boothCenterKannada'] = TranslitHelper.translate_to_kannada(clean_val)
-
-                    elif 'relation' in key_lower:
-                        # 1. Specialized relation type extraction
-                        curr_rel = clean_val if clean_val else raw_text
-                        rt_to_map = curr_rel.split(':', 1)[0].strip() if ':' in curr_rel else curr_rel
-                        additional_fields['relationType'] = TranslitHelper.map_relation_type(rt_to_map)
-
-                    elif 'house' in key_lower:
-                        # HIGH-SPEED HOUSE NUMBER (GLOBAL MAP & LABELS)
-                        curr_val = clean_val if clean_val else raw_text
-                        def find_house_no_near_labels(blob):
-                            if not blob: return ""
-                            # ALPHANUMERIC SUPPORT: Use only Indian digit normalization, skip aggressive OCR digit map
-                            blob_norm = TranslitHelper.normalize_digits(blob).upper()
-                            for label in HOUSE_LABELS:
-                                pattern = re.escape(label) + r'[\s\:\-\.\|]*([A-Z0-9/\-]+)'
-                                matches = re.findall(pattern, blob_norm)
-                                if matches:
-                                    for m in matches:
-                                        # Keep the match if it contains at least one digit
-                                        if any(c.isdigit() for c in m): return m
-                            return ""
-
-                        house_val = find_house_no_near_labels(curr_val)
-                        if not house_val:
-                            if local_cell_words:
-                                house_val = find_house_no_near_labels(_extract_text_fast(cell_full_rect, local_cell_words))
-                            if not house_val: house_val = find_house_no_near_labels(full_text)
-                        if not house_val:
-                            house_val = re.sub(r'^(?:HOUSE|H\.?\s*NO|HS|NO|NUM|H)\b[:\- .]*', '', curr_val, flags=re.IGNORECASE).strip()
-                        if house_val:
-                            house_val = house_val.upper()
-                            # Allow commas, periods, and hashes for accurate address formatting
-                            house_val = re.sub(r'[^A-Z0-9\s\/\-\.,#]', ' ', house_val)
-                            house_val = ' '.join(house_val.split()).strip()
-                        additional_fields['houseNo'] = house_val
-                    elif any(k in key_lower for k in ['serial', 'assembly', 'ac', 'pc', 'part']):
-                        num_val = re.sub(r'[^0-9/,\-]', '', clean_val)
-                        if 'serial' in key_lower:
-                            # User wants to add serial numbers manually, so keep it blank
-                            additional_fields['serialNo'] = ""
-                        elif any(k in key_lower for k in ['assembly', 'ac']):
-                            additional_fields['assemblyNo'] = num_val
-                        else:
-                            additional_fields['partNo'] = num_val
-                    
-                    if field_key not in additional_fields:
-                        additional_fields[field_key] = clean_val
-
-                    # Update clean_val for logging so it shows the sanitized/mapped value
-                    log_val = additional_fields.get(field_key, clean_val)
-                    print(f"         > {field_key}: {log_val}")
-                except Exception as ex:
-                    print(f"         > {field_key}: Error ({str(ex)})")
-        
-        # === SMART FALLBACK (GRID PROTECTION) ===
-        if full_text and (not additional_fields.get('nameEnglish') or len(additional_fields.get('nameEnglish', '')) < 2):
-            lines = [l.strip() for l in full_text.split('\n') if l.strip()]
-            for line in lines:
-                if any(k in line.lower() for k in ['name', 'nam']) and not any(k in line.lower() for k in ['husband', 'father', 'mother', 'other']):
-                    detected = re.sub(r'^(?:Name|Nam)[:\- .]*', '', line, flags=re.IGNORECASE).strip()
-                    if detected and len(detected) > 2:
-                        name = TranslitHelper.sanitize_name(detected)
-                        additional_fields['name'] = name
-                        additional_fields['nameEnglish'] = name
-                        additional_fields['nameKannada'] = TranslitHelper.translate_to_kannada(name)
-                        break
-
-        if full_text and (not additional_fields.get('relativeNameEnglish') or len(additional_fields.get('relativeNameEnglish', '')) < 2):
-            rel_prefixes = ["Husband's", "Father's", "Mother's", "Other"]
-            for prefix in rel_prefixes:
-                pattern = f'{re.escape(prefix)}\\s*(?:Name)?[:\\- .]*(.*)'
-                match = re.search(pattern, full_text, flags=re.IGNORECASE)
-                if match:
-                    detected = match.group(1).split('\n')[0].strip()
-                    if detected and len(detected) > 2:
-                        rel_name = TranslitHelper.sanitize_name(detected, is_relative=True)
-                        additional_fields['relativeName'] = rel_name
-                        additional_fields['relativeNameEnglish'] = rel_name
-                        additional_fields['relativeNameKannada'] = TranslitHelper.translate_to_kannada(rel_name)
-                        break
-
-        # === SMART FALLBACK (GENDER RECOVERY) ===
-        # If Gender is missing, scan the entire cell's full_text for recovery
-        if full_text and not additional_fields.get('gender'):
-             lines = [l.strip() for l in full_text.split('\n') if l.strip()]
-             for line in lines:
-                  g = TranslitHelper.map_gender(line)
-                  if g:
-                       additional_fields['gender'] = g
-                       additional_fields['genderEnglish'] = g
-                       additional_fields['genderKannada'] = TranslitHelper.translate_to_kannada(g)
-                       break
-
-        # === USER REQUEST: Mandatory Fields Filter (DISABLED TO PREVENT DATA LOSS) ===
-        # We now include all records even if some fields are missing, but we still log the missing info.
-        name_val = additional_fields.get('nameEnglish', '').strip()
-        rel_name_val = additional_fields.get('relativeNameEnglish', '').strip()
-        
-        has_id = bool(voter_id_text and len(voter_id_text.strip()) >= 4)
-        has_name = bool(name_val and len(name_val) >= 2)
-        has_relative = bool(rel_name_val and len(rel_name_val) >= 2)
-        
-        # User Request: Keep if Voter ID, Name, and Relative Name are present. Otherwise drop.
-        if not (has_id and has_name and has_relative):
-            should_skip = True
-            skip_reason = "Missing valid Voter ID, Name, or Relative Name"
-            print(f"      ⏭️  SKIPPING Page {page_num+1}, Row {row+1}, Col {col+1}: {skip_reason}")
-
-        # Return result
-        result = {
-            'page': page_num + 1,
-            'column': col + 1,
-            'row': row + 1,
-            'voterID': voter_id_text if voter_id_text else "",
-            'full_text': full_text,
-            'name': additional_fields.get('name', ''),
-            'nameEnglish': additional_fields.get('nameEnglish', ''),
-            'nameKannada': additional_fields.get('nameKannada', ''),
-            'relativeName': additional_fields.get('relativeName', ''),
-            'relativeNameEnglish': additional_fields.get('relativeNameEnglish', ''),
-            'relativeNameKannada': additional_fields.get('relativeNameKannada', ''),
-            'age': additional_fields.get('age', ''),
-            'gender': additional_fields.get('gender', ''),
-            'genderEnglish': additional_fields.get('genderEnglish', ''),
-            'genderKannada': additional_fields.get('genderKannada', ''),
-            'relationType': additional_fields.get('relationType', ''),
-            'houseNo': additional_fields.get('houseNo', ''),
-            'serialNo': additional_fields.get('serialNo', ''),
-            'assemblyNo': additional_fields.get('assemblyNo', ''),
-            'partNo': additional_fields.get('partNo', ''),
-            'boothCenter': additional_fields.get('boothCenter', ''),
-            'boothCenterEnglish': additional_fields.get('boothCenterEnglish', ''),
-            'boothCenterKannada': additional_fields.get('boothCenterKannada', ''),
-            'boothAddress': additional_fields.get('boothAddress', ''),
-            'boothAddressEnglish': additional_fields.get('boothAddressEnglish', ''),
-            'boothAddressKannada': additional_fields.get('boothAddressKannada', ''),
-            'metadata': {
-                'voter_id_confidence': voter_id_confidence,
-                'photo_quality': photo_quality,
-                'text_method': text_method,
-                'skip_reason': skip_reason
-            },
-            'stats': cell_stats,
-            'skipped': should_skip
-        }
-        return result
-        
-    except Exception as e:
-        print(f"  ERROR: {str(e)}")
-        return {'skipped': True, 'error': str(e)}
-
-def detect_grid_offset(page, config, expected_first_cell_y):
-    """
-    Detects if the grid is shifted vertically on this page (e.g. larger header).
-    Returns y_offset (positive = shifted down).
-    """
-    try:
-        # Search area: Top 40% of page
-        page_h = page.rect.height
-        search_rect = fitz.Rect(0, 0, page.rect.width, page_h * 0.4)
-        words = page.get_text("words", clip=search_rect)
-        
-        # Look for English anchors
-        anchors_y = []
-        for w in words:
-            text = w[4].strip().lower()
-        anchors_y.sort()
-        
-        # Find the first "cluster" of Y values. This corresponds to the first row of cells (Row 1).
-        # The "Header Reference" for this config is usually where the first cell starts.
-        
-        # Let's say we find the "Name" label at Y=180.
-        # We need to know where "Name" label SHOULD be in the static config.
-        # This is hard to know exactly without the template reference.
-        
-        # ALTERNATE STRATEGY: Find the FIRST Horizontal Line that spans the page width
-        # This marks the delimiter between Header and Grid.
-        
-        drawings = page.get_drawings()
-        lines = []
-        for p in drawings:
-            r = p['rect']
-            # Horizontal line, reasonable width > 300
-            if r.height < 5 and r.width > 300 and r.y0 > 100 and r.y0 < page_h * 0.4:
-                lines.append(r.y0)
-        
-        lines.sort()
-        
-        detected_start_y = 0
-        
-        if lines:
-            # The last line in the top region likely separates header from data
-            detected_start_y = lines[-1]
-        elif anchors_y:
-             # Fallback to text: Assume "Name" label is ~25px below the cell top
-             detected_start_y = anchors_y[0] - 25
-        else:
-            return 0
-            
-        # Calculate Offset
-        # We compare detected_start_y with `expected_first_cell_y` (from static config)
-        # expected_first_cell_y is the TOP of the first cell (grid.y)
-        
-        offset = detected_start_y - expected_first_cell_y
-        
-        # Threshold: Ignore tiny shifts (<10px) to avoid jitter
-        if abs(offset) < 10:
-            return 0
-            
-        print(f"      📏 Dynamic Header Detect: Grid Start Y={detected_start_y:.1f} (Exp: {expected_first_cell_y:.1f}) -> Offset: {offset:.1f}")
-        return offset
-        
-        dark_rows = np.where(row_means < threshold)[0]
-        
-        if len(dark_rows) > 0:
-            # Group consecutive dark rows into "lines"
-            lines_y = []
-            if len(dark_rows) > 0:
-                current_group = [dark_rows[0]]
-                for i in range(1, len(dark_rows)):
-                    if dark_rows[i] - dark_rows[i-1] <= 2: # Combine adjacent rows
-                        current_group.append(dark_rows[i])
-                    else:
-                        # End of line group -> Take average Y
-                        avg_y = sum(current_group) / len(current_group)
-                        lines_y.append(avg_y)
-                        current_group = [dark_rows[i]]
-                
-                # Add last group
-                if current_group:
-                    avg_y = sum(current_group) / len(current_group)
-                    lines_y.append(avg_y)
-            
-            if lines_y:
-                # Topmost line found in image coordinates
-                top_line_px = lines_y[0]
-                
-                # Convert back to PDF coordinates
-                # PDF Y = SearchMinY + (PixelY / ZoomFactor)
-                top_line_pdf_y = search_min_y + (top_line_px / 2.0)
-                
-                # Assume this is the top grid line
-                grid_y = config.get('grid', {}).get('y', 0)
-                offset = top_line_pdf_y - grid_y
-                
-                if abs(offset) < 500:
-                    print(f"      📸 Image-Align: Detected Grid Y={top_line_pdf_y:.1f} (Exp {grid_y}), Offset={offset:.1f}")
-                    return offset
-
-        return 0
-        
-    except Exception as e:
-        print(f"      ⚠️  Auto-Align Error: {e}")
-        return 0
-
-# === GLOBAL CACHE FOR ALIGNMENT ===
-ALIGNMENT_CACHE = {}
-
-def is_cell_empty(pix_or_img, threshold=500):
-    """
-    Check if a cell is effectively empty (low ink density).
-    Returns True if empty.
-    """
-    try:
-        # FAST PATH: PIL extremas
-        if isinstance(pix_or_img, fitz.Pixmap):
-            # Convert Pixmap to PIL for fast extrema check
-            img_pil = Image.frombytes("RGB", [pix_or_img.width, pix_or_img.height], pix_or_img.samples)
-            extrema = img_pil.convert('L').getextrema()
-            if extrema[1] - extrema[0] < 10: return True
-            img = np.array(img_pil.convert('L'))
-        elif isinstance(pix_or_img, Image.Image):
-            extrema = pix_or_img.convert('L').getextrema()
-            if extrema[1] - extrema[0] < 10: return True
-            img = np.array(pix_or_img.convert('L'))
-        else:
-            return False
-            
-        # Threshold (Black text on white background)
-        _, thresh = cv2.threshold(img, 200, 255, cv2.THRESH_BINARY_INV)
-        non_zero = cv2.countNonZero(thresh)
-        return non_zero < threshold
-    except:
-        return False
-
-def detect_page_alignment(page, config, file_id=None):
-    """
-    Detects the 'Anchor' Y position dynamically using multiple strategies:
-    1. CV2 Horizontal Lines (Header-Grid separator)
-    2. Text Anchors ("Name", "Age", "नाव", "वय")
-    3. Voter ID Patterns (EPIC)
-    """
-    try:
-        # 1. CHECK CACHE
-        grid_y = config.get('grid', {}).get('y', 0)
-        page_h = page.rect.height
-        
-        if file_id and file_id in ALIGNMENT_CACHE:
-            cached_offset = ALIGNMENT_CACHE[file_id]
-            # Verify if cached offset is sane
-            if abs(cached_offset) < page_h * 0.5:
-                return cached_offset
-
-        # Search area: Top 50% of page
-        search_region_h = page_h * 0.5
-        search_rect = fitz.Rect(0, 0, page.rect.width, search_region_h)
-
-        # STRATEGY 1: CV2 Horizontal Lines (Highly Reliable for clean scans)
-        try:
-            zoom = 150 / 72.0 
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat, clip=search_rect)
-            
-            import cv2
-            import numpy as np
-            
-            img_bytes = pix.tobytes("png")
-            nparr = np.frombuffer(img_bytes, np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
-            
-            # Canny + HoughLinesP
-            edges = cv2.Canny(img, 50, 150, apertureSize=3)
-            lines = cv2.HoughLinesP(edges, 1, np.pi/180, threshold=100, minLineLength=200, maxLineGap=10)
-            
-            if lines is not None:
-                h_lines = sorted([line[0][1] / zoom for line in lines if abs(line[0][1] - line[0][3]) < 5])
-                if h_lines:
-                    # Find first major line starting after 100pt (likely top of grid)
-                    for find_y in h_lines:
-                        if find_y > 100:
-                            offset = find_y - grid_y
-                            if abs(offset) < page_h * 0.4:
-                                print(f"      ⚓ Smart Align (Lines): Found at {find_y:.1f}, Offset={offset:.1f}")
-                                if file_id: ALIGNMENT_CACHE[file_id] = offset
-                                return offset
-        except: pass
-
-        # STRATEGY 2: Text Anchors (नाव, Name, वय, Age)
-        words = page.get_text("words", clip=search_rect)
-        anchors_y = []
-        for w in words:
-            text = w[4].strip()
-            # Look for common labels found in every voter record
-            if any(k in text for k in ['नाव', 'Name', 'Age', 'वय', 'लिंग', 'Gender', 'Husband', 'Father']):
-                if w[1] > 100: # Below header
-                    anchors_y.append(w[1])
-        
-        if anchors_y:
-            anchors_y.sort()
-            # Topmost label. In template, 'Name' might be at grid_y + 20
-            # Let's assume the first label defines the top of the grid
-            first_label_y = anchors_y[0]
-            
-            # Search for relative Y of 'Name' or 'Serial No' in template
-            cell_template = config.get('cellTemplate', {})
-            fields = cell_template.get('fields', {})
-            rel_y = 20 # Default guess
-            for fk, fv in fields.items():
-                if 'name' in fk.lower() or 'serial' in fk.lower():
-                    rel_y = fv.get('y', 20)
-                    break
-            
-            actual_grid_y = first_label_y - rel_y
-            offset = actual_grid_y - grid_y
-            if abs(offset) < page_h * 0.4:
-                print(f"      ⚓ Smart Align (Labels): Found at {actual_grid_y:.1f}, Offset={offset:.1f}")
-                if file_id: ALIGNMENT_CACHE[file_id] = offset
-                return offset
-
-        # STRATEGY 3: Voter ID Regex (Original Fallback)
-        voter_id_candidates = []
-        for w in words:
-            text = w[4].strip().upper().replace(" ", "")
-            if EPIC_REGEX.match(text) or LOOSE_EPIC_REGEX.match(text):
-                voter_id_candidates.append(w[1])
-
-        if voter_id_candidates:
-            voter_id_candidates.sort()
-            first_id_y = voter_id_candidates[0]
-            
-            cell_template = config.get('cellTemplate', {})
-            vid_box = cell_template.get('voterIdBox', {})
-            vid_rel_y = vid_box.get('y', 10) 
-            
-            actual_grid_y = first_id_y - vid_rel_y
-            offset = actual_grid_y - grid_y
-            
-            if abs(offset) < page_h * 0.4:
-                print(f"      ⚓ Smart Align (EPIC): Found at {actual_grid_y:.1f}, Offset={offset:.1f}")
-                if file_id: ALIGNMENT_CACHE[file_id] = offset
-                return offset
-
-        return 0.0
-    except Exception as e:
-        print(f"      ⚠️  Alignment Error: {e}")
-        return 0.0
-
-def process_single_page_worker(task_info):
-    """
-    Worker to process a WHOLE page.
-    Optimized for high-speed digital extraction and 'Zero-Skip' integrity.
-    """
-    try:
-        pdf_path = task_info['pdf_path']
-        page_num = task_info['page_num']
-        config = task_info['config']
-        file_id = task_info.get('file_id', 'default')
-        
-        doc = fitz.open(pdf_path)
-        page = doc[page_num]
-        
-        # === HIGH-SPEED DIGITAL DETECTION ===
-        # Extract ALL words once to avoid hundreds of repetitive PDF parsing calls
-        page_words = page.get_text("words")
-        digital_mode = len(page_words) > 50 # Heuristic for digital PDF
-        
-        # === SMART ANCHOR ALIGNMENT ===
-        y_offset = detect_page_alignment(page, config, file_id)
-        
-        # === GRID DEFINITION ===
-        grid = config.get('grid', {})
-        grid_rows, grid_cols = grid.get('rows', 4), grid.get('columns', 3)
-        grid_x, grid_y = grid.get('x', 0), grid.get('y', 0)
-        grid_width, grid_height = grid.get('width', 1500), grid.get('height', 2000)
-        col_positions, row_positions = grid.get('colPositions'), grid.get('rowPositions')
-        skip_header, skip_footer = config.get('skipHeaderHeight', 0), config.get('skipFooterHeight', 0)
-        
-        cell_width, cell_height = grid_width / grid_cols, grid_height / grid_rows
-        extraction_limits = (skip_header, page.rect.height - skip_footer)
-        
-        # Reference scale
-        first_cell_width = (col_positions[1] - col_positions[0]) if col_positions and len(col_positions) > 1 else cell_width
-        first_cell_height = (row_positions[1] - row_positions[0]) if row_positions and len(row_positions) > 1 else cell_height
-
-        # === GENERATE CELLS (ZERO-SKIP) ===
-        manual_grid_cells = []
-        for row in range(grid_rows):
-            for col in range(grid_cols):
-                cx = col_positions[col] if col_positions and col < len(col_positions) else grid_x + (col * cell_width)
-                cy = row_positions[row] if row_positions and row < len(row_positions) else grid_y + (row * cell_height)
-                cw = (col_positions[col+1] - col_positions[col]) if col_positions and col+1 < len(col_positions) else cell_width
-                ch = (row_positions[row+1] - row_positions[row]) if row_positions and row+1 < len(row_positions) else cell_height
-                
-                cy += y_offset # Apply detected alignment
-                manual_grid_cells.append({
-                    'x': cx, 'y': cy, 'width': cw, 'height': ch,
-                    'row': row, 'col': col,
-                    'scale_x': cw / first_cell_width if first_cell_width else 1.0,
-                    'scale_y': ch / first_cell_height if first_cell_height else 1.0,
-                    'first_cell_width': first_cell_width,
-                    'first_cell_height': first_cell_height
-                })
-
-        # === INITIALIZE PROCESSORS ===
-        processors = {'ocr': None, 'photo': None, 'smart': None}
-        if OCR_400DPI_AVAILABLE:
-            proc_ocr = OCRProcessor400DPI()
-            proc_ocr.set_ocr_language(config.get('language', 'mr'))
-            processors['ocr'] = proc_ocr
-        if PHOTO_PROCESSOR_AVAILABLE: processors['photo'] = PhotoProcessor()
-        if SMART_DETECTOR_AVAILABLE: processors['smart'] = SmartDetector()
-
-        # === MASTER RENDER (FOR HYBRID MODES) ===
-        performance_mode = config.get('performanceMode', 'balanced')
-        render_dpi = 200 if performance_mode == 'fast' else 300
-        master_img = None
-        try:
-            pix = page.get_pixmap(dpi=render_dpi, alpha=False)
-            master_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        except: pass
-
-        # === EXTRACT PAGE FIELDS (DIGITAL PRIORITY) ===
-        page_data = {'prabhag': config.get('prabhag', ''), 'boothNo': config.get('boothNo', '')}
-        page_template = config.get('pageTemplate', {})
-        
-        if page_template:
-            for field_key, box in page_template.items():
-                try:
-                    f_rect = fitz.Rect(box['x'], box['y'], box['x'] + box['width'], box['y'] + box['height'])
-                    val = ""
-                    
-                    # High speed digital path for booth info
-                    if digital_mode:
-                        val = _extract_text_fast(f_rect, page_words)
-                    
-                    # OCR Fallback
-                    if not val and processors['ocr']:
-                        p = page.get_pixmap(clip=f_rect, dpi=300, alpha=False)
-                        img = Image.frombytes("RGB", [p.width, p.height], p.samples)
-                        res = processors['ocr'].extract_full_cell_text(image=img)
-                        val = res.get('text', '')
-                    
-                    if any(k in field_key.lower() for k in ['booth', 'center', 'address']):
-                        val = TranslitHelper.clean_booth_info(val)
-                    
-                    page_data[field_key] = val
-                    if val:
-                         page_data[f"{field_key}English"] = val
-                         page_data[f"{field_key}Kannada"] = TranslitHelper.translate_to_kannada(val)
-                except: pass
-
-        # === PROCESS CELLS ===
-        results = []
-        for cell_info in manual_grid_cells:
-            # Pass pre-extracted words for maximum speed
-            res = _extract_cell_internal(
-                page, page_num, cell_info, config, 
-                extraction_limits, processors, 
-                master_page_img=master_img, 
-                master_page_scale=render_dpi/72.0,
-                page_words=page_words
-            )
-            
-            if res and not res.get('skipped'):
-                for pk, pv in page_data.items(): res[pk] = pv
-                # Ensure translation
-                if res.get('name'):
-                    res['nameEnglish'] = res['name']
-                    res['nameKannada'] = TranslitHelper.translate_to_kannada(res['name'])
-                if res.get('relativeName'):
-                    res['relativeNameEnglish'] = res['relativeName']
-                    res['relativeNameKannada'] = TranslitHelper.translate_to_kannada(res['relativeName'])
-            
-            results.append(res)
-            
-        doc.close()
-        return results
-    except Exception as e:
-        print(f"CRITICAL PAGE ERROR: {e}")
-        return []
-        
-    except Exception as e:
-        print(f"CRITICAL ERROR in page worker {task_info.get('page_num')}: {e}")
-        import traceback
-        traceback.print_exc()
-        return []
-
-# GLOBAL WORKER CACHE
-WORKER_OCR = None
-WORKER_BOX = None
-
-def init_worker():
-    """
-    Initializer for Multiprocessing Workers.
-    Creates the OCR Processor AND Box Detector ONCE per process.
-    """
-    global WORKER_OCR, WORKER_BOX
-    import os
-    pid = os.getpid()
-    try:
-        # print(f"   🔧 Worker {pid}: Initializing Processors...")
-        from ocr_processor_400dpi import OCRProcessor400DPI
-        WORKER_OCR = OCRProcessor400DPI() 
-        
-        # Initialize BoxDetector if module available
-        if BOX_DETECTOR_AVAILABLE:
-            from box_detector import BoxDetector
-            WORKER_BOX = BoxDetector()
-            
-        # print(f"   ✅ Worker {pid}: Ready.")
-    except Exception as e:
-        print(f"   ❌ Worker {pid} Init Failed: {e}")
-
-def process_page(pdf_path, page_num, config, template, box_detector_config=None):
-    """
-    Process a single page (Worker Function).
-    """
-    try:
-        import os
-        pid = os.getpid()
-        
-        # Use Cached Processor
-        global WORKER_OCR, WORKER_BOX
-        
-        if WORKER_OCR is None:
-             # Fallback
-             from ocr_processor_400dpi import OCRProcessor400DPI
-             WORKER_OCR = OCRProcessor400DPI()
-             
-        local_ocr_processor = WORKER_OCR
-        # Update quality mode based on config
-        performance_mode = config.get('performanceMode', 'balanced')
-        local_ocr_processor.set_quality_mode(performance_mode)
-        
-        # Use Cached Box Detector
-        local_box_detector = None
-        # FORCE ENABLE: If BoxDetector is available, we USE it for Dynamic Grid (User Request)
-        # Verify if we should use it? User asked to "enable" it.
-        # We'll treat it as enabled by default if the module is loaded.
-        use_auto_grid = BOX_DETECTOR_AVAILABLE
-        
-        if use_auto_grid:
-            if WORKER_BOX is None:
-                from box_detector import BoxDetector
-                WORKER_BOX = BoxDetector()
-            local_box_detector = WORKER_BOX
-        
-        # Open PDF (Must be done in worker)
-        doc = fitz.open(pdf_path)
-        page = doc[page_num]
-        
-        # === SMART ANCHOR ALIGNMENT (WITH CACHING & CV2) ===
-        # This part needs to be re-evaluated for worker context.
-        # For now, assume alignment is done once per page.
-        # If detect_page_alignment uses CV2, it might need its own processor.
-        # For simplicity, let's assume it's lightweight or already cached.
-        y_offset = detect_page_alignment(page, config, f"{pdf_path}_{page_num}") # Pass unique file_id
-        detected_cells = []
-        
-        # === GENERATE CELLS DYNAMICALLY ===
-        grid = config.get('grid', {})
-        grid_rows = grid.get('rows', 4)
-        grid_cols = grid.get('columns', 3)
-        grid_x = grid.get('x', 0)
-        grid_y = grid.get('y', 0)
-        grid_width = grid.get('width', 1500)
-        grid_height = grid.get('height', 2000)
-        col_positions = grid.get('colPositions')
-        row_positions = grid.get('rowPositions')
-        skip_header = config.get('skipHeaderHeight', 0)
-        skip_footer = config.get('skipFooterHeight', 0)
-        
-        cell_width = grid_width / grid_cols
-        cell_height = grid_height / grid_rows
-        
-        extraction_limits = (skip_header, page.rect.height - skip_footer)
-        
-        first_cell_width = cell_width
-        first_cell_height = cell_height
-        if col_positions and len(col_positions) > 1:
-            first_cell_width = col_positions[1] - col_positions[0]
-        if row_positions and len(row_positions) > 1:
-            first_cell_height = row_positions[1] - row_positions[0]
-
-        # Box detection logic
-        if use_auto_grid and local_box_detector:
-            try:
-                # Use cached local_box_detector (Already initialized in worker header)
-                # ...
-                
-                detected_start_y = grid_y + y_offset
-                safe_start_y = max(0, detected_start_y - 50)
-                
-                det_zoom = 150 / 72.0
-                det_mat = fitz.Matrix(det_zoom, det_zoom)
-                det_rect = fitz.Rect(0, safe_start_y, page.rect.width, page.rect.height - skip_footer)
-                det_pix = page.get_pixmap(matrix=det_mat, clip=det_rect, alpha=False)
-                
-                import numpy as np
-                import cv2
-                if det_pix.n == 3:
-                    det_img = np.frombuffer(det_pix.samples, dtype=np.uint8).reshape(det_pix.h, det_pix.w, 3)
-                    det_img = cv2.cvtColor(det_img, cv2.COLOR_RGB2BGR)
-                elif det_pix.n == 4:
-                    det_img = np.frombuffer(det_pix.samples, dtype=np.uint8).reshape(det_pix.h, det_pix.w, 4)
-                    det_img = cv2.cvtColor(det_img, cv2.COLOR_RGBA2BGR)
-                else:
-                    det_img = np.frombuffer(det_pix.samples, dtype=np.uint8).reshape(det_pix.h, det_pix.w, det_pix.n)
-                    if det_pix.n == 1:
-                        det_img = cv2.cvtColor(det_img, cv2.COLOR_GRAY2BGR)
-
-                raw_boxes = local_box_detector.detect_boxes_from_cv_image(det_img)
-                
-                pdf_boxes = []
-                for b in raw_boxes:
-                    s = 1.0 / det_zoom
-                    bx = b['x'] * s
-                    by = (b['y'] * s) + safe_start_y
-                    bw = b['width'] * s
-                    bh = b['height'] * s
-                    if (by + bh) <= (page.rect.height - skip_footer):
-                         pdf_boxes.append({'x': bx, 'y': by, 'width': bw, 'height': bh})
-                
-                if pdf_boxes:
-                    grid_info = local_box_detector.organize_into_grid(pdf_boxes)
-                    d_rows = grid_info.get('rows', 0)
-                    d_cols = grid_info.get('columns', 0)
-                    if d_rows >= 2 and d_cols >= 2:
-                        detected_grid = grid_info.get('grid', [])
-                        for r_idx, row_list in enumerate(detected_grid):
-                            for c_idx, box in enumerate(row_list):
-                                final_w = box['width']
-                                final_h = box['height']
-                                detected_cells.append({
-                                     'x': box['x'], 'y': box['y'], 'width': final_w, 'height': final_h,
-                                     'row': r_idx, 'col': c_idx,
-                                     'scale_x': final_w / first_cell_width, 'scale_y': final_h / first_cell_height,
-                                     'first_cell_width': first_cell_width, 'first_cell_height': first_cell_height
-                                })
-            except Exception as e:
-                print(f"      ⚠️  Auto-Grid Detection Error in worker for page {page_num+1}: {e}")
-
-        cells_to_process = []
-        if detected_cells and len(detected_cells) > 5:
-             cells_to_process = detected_cells
-        else:
-             for col in range(grid_cols):
-                 for row in range(grid_rows):
-                     if col_positions and row_positions:
-                         cx = col_positions[col] if col < len(col_positions) else grid_x + (col * cell_width)
-                         cy = row_positions[row] if row < len(row_positions) else grid_y + (row * cell_height)
-                         cw = (col_positions[col+1] - col_positions[col]) if col+1 < len(col_positions) else (grid_x+grid_width-cx)
-                         ch = (row_positions[row+1] - row_positions[row]) if row+1 < len(row_positions) else (grid_y+grid_height-cy)
-                     else:
-                         cx = grid_x + (col * cell_width)
-                         cy = grid_y + (row * cell_height)
-                         cw, ch = cell_width, cell_height
-                     
-                     cy += y_offset
-                         
-                     cells_to_process.append({
-                         'x': cx, 'y': cy, 'width': cw, 'height': ch,
-                         'row': row, 'col': col,
-                         'scale_x': cw / first_cell_width,
-                         'scale_y': ch / first_cell_height,
-                         'first_cell_width': first_cell_width,
-                         'first_cell_height': first_cell_height
-                     })
-
-        # Initialize other processors locally if needed, or pass them.
-        # For now, only OCR is globally cached.
-        processors = {
-            'ocr': local_ocr_processor,
-            'photo': None,
-            'smart': None,
-            'box': None
-        }
-        
-        try:
-            if PHOTO_PROCESSOR_AVAILABLE:
-                from photo_processor import PhotoProcessor
-                processors['photo'] = PhotoProcessor()
-        except: pass
-        
-        try:
-            if SMART_DETECTOR_AVAILABLE:
-                from smart_detector import SmartDetector
-                processors['smart'] = SmartDetector()
-        except: pass
-
-        # BoxDetector is already used above for grid detection, if needed.
-        # If it's needed for _extract_cell_internal, it should be initialized here.
-        # For now, let's assume it's not needed or handled by the main process.
-        # if BOX_DETECTOR_AVAILABLE:
-        #     processors['box'] = BoxDetector()
-        
-        page_results = []
-        
-        # === PERFORMANCE OPTIMIZATION: RENDER PAGE ONCE ===
-        # Choose DPI based on performance mode
-        performance_mode = config.get('performanceMode', 'balanced')
-        if performance_mode == 'fast':
-            render_dpi = 250
-        elif performance_mode == 'balanced':
-            render_dpi = 300
-        else:
-            render_dpi = 400
-            
-        master_page_img = None
-        master_page_scale = render_dpi / 72.0
-        try:
-            page_pix = page.get_pixmap(dpi=render_dpi, alpha=False)
-            master_page_img = Image.frombytes("RGB", [page_pix.width, page_pix.height], page_pix.samples)
-        except Exception as e:
-            print(f"      ⚠️  Master page render failed in worker: {e}")
-
-        # === EXTRACT PAGE LEVEL FIELDS (Booth Info) ===
-        page_data = {}
-        # New constant fields from config
-        page_data['prabhag'] = config.get('prabhag', '')
-        page_data['boothNo'] = config.get('boothNo', '')
-        page_data['boothName'] = config.get('boothName', '')
-        page_data['boothNameKannada'] = config.get('boothNameKannada', '')
-        
-        page_template = config.get('pageTemplate', {})
-        
-        if page_template and processors.get('ocr'):
-             for field_key, field_box in page_template.items():
-                    try:
-                        r_x = field_box.get('x', 0)
-                        r_y = field_box.get('y', 0)
-                        r_w = field_box.get('width', 0)
-                        r_h = field_box.get('height', 0)
-                        
-                        full_rect = fitz.Rect(r_x, r_y, r_x + r_w, r_y + r_h)
-
-                        # Crop from master image
-                        cropped_field_img = None
-                        if master_page_img:
-                            left = r_x * master_page_scale
-                            top = r_y * master_page_scale
-                            right = (r_x + r_w) * master_page_scale
-                            bottom = (r_y + r_h) * master_page_scale
-                            cropped_field_img = master_page_img.crop((left, top, right, bottom))
-                        
-                        # Determine if this is a booth-related field
-                        is_booth_field = any(k in field_key.lower() for k in ['booth', 'center', 'address'])
-                        # Rule: Force English OCR as requested by User
-                        force_marathi_val = False 
-                        
-                        field_res = processors['ocr'].extract_full_cell_text(
-                            image=cropped_field_img,
-                            pdf_page=None if cropped_field_img else page,
-                            rect=None if cropped_field_img else full_rect,
-                            force_marathi=force_marathi_val 
-                        )
-                        
-                        # RULE: For booth fields, use raw text + special cleaning for Z.P.
-                        if is_booth_field:
-                            val = field_res.get('raw_text', '').strip()
-                            val = TranslitHelper.clean_booth_info(val)
-                        else:
-                            val = field_res.get('text', '').strip()
-                            # CLEANUP: Remove common OCR garbage for standard fields
-                            val = re.sub(r'[|:;!॥\--]', '', val).strip()
-                            
-                        val = ' '.join(val.split())
-                        
-                        page_data[field_key] = val
-                        
-                        if val:
-                            try:
-                                # RULE: Transliterate to English/Kannada if Devanagari is present
-                                if any('\u0900' <= char <= '\u097F' for char in val):
-                                     eng_v = TranslitHelper.transliterate_marathi_to_english(val)
-                                     page_data[field_key] = eng_v # Force English in base field
-                                     page_data[f"{field_key}English"] = eng_v
-                                     page_data[f"{field_key}Kannada"] = TranslitHelper.transliterate_marathi_to_kannada(val)
-                                else:
-                                     page_data[field_key] = val
-                                     page_data[f"{field_key}English"] = val
-                                     page_data[f"{field_key}Kannada"] = TranslitHelper.translate_to_kannada(val)
-                            except:
-                                page_data[f"{field_key}English"] = ""
-                                page_data[f"{field_key}Kannada"] = ""
-                    except Exception as e:
-                        pass
-
-             # === SMART FALLBACK: Search for missing booth info if not found via template ===
-             if (not page_data.get('boothCenter') or len(page_data.get('boothCenter', '')) < 5) and master_page_img:
-                 try:
-                     # Scan Top 15% of the page
-                     header_h = int(page.rect.height * 0.15)
-                     header_img = master_page_img.crop((0, 0, int(page.rect.width * master_page_scale), int(header_h * master_page_scale)))
-                     
-                     # Force English OCR (False) to avoid Marathi input as requested
-                     header_res = processors['ocr'].extract_full_cell_text(image=header_img, force_marathi=False)
-                     header_text = header_res.get('raw_text', '')
-                     if header_text:
-                         # Booth Center patterns
-                         for p in [r'(?:मतदान केंद्राचे नाव|नाम|नाव)\s*[:\-]*\s*(.*)', r'(?:Polling Station Name|Station Name)\s*[:\-]*\s*(.*)']:
-                             m = re.search(p, header_text, re.IGNORECASE)
-                             if m:
-                                 det = m.group(1).split('\n')[0].strip()
-                                 if len(det) > 5:
-                                     # FIX: Common Z.P. OCR error
-                                     det = re.sub(r'\b2[,. ]+2\b', 'Z.P.', det)
-                                     det = re.sub(r'\b2[,. ]+P\b', 'Z.P.', det)
-                                     det = TranslitHelper.clean_booth_info(det); page_data['boothCenter'] = det
-                                     try: 
-                                         # RULE: Transliterate to English if Devanagari is present
-                                         if any('\u0900' <= char <= '\u097F' for char in det):
-                                             page_data['boothCenterEnglish'] = TranslitHelper.transliterate_marathi_to_english(det)
-                                             page_data['boothCenterKannada'] = TranslitHelper.transliterate_marathi_to_kannada(det)
-                                         else:
-                                             page_data['boothCenterEnglish'] = det
-                                             page_data['boothCenterKannada'] = TranslitHelper.translate_to_kannada(det)
-                                     except: pass
-                                     break
-                         # Booth Address patterns
-                         for p in [r'(?:मतदान केंद्राचे पत्ता|पत्ता)\s*[:\-]*\s*(.*)', r'(?:Polling Station Address|Address)\s*[:\-]*\s*(.*)']:
-                             m = re.search(p, header_text, re.IGNORECASE)
-                             if m:
-                                 det = m.group(1).split('\n')[0].strip()
-                                 if len(det) > 5:
-                                     # FIX: Common Z.P. OCR error
-                                     det = re.sub(r'\b2[,. ]+2\b', 'Z.P.', det)
-                                     det = re.sub(r'\b2[,. ]+P\b', 'Z.P.', det)
-                                     det = TranslitHelper.clean_booth_info(det); page_data['boothAddress'] = det
-                                     try: 
-                                         # RULE: Transliterate to English if Devanagari is present
-                                         if any('\u0900' <= char <= '\u097F' for char in det):
-                                             page_data['boothAddressEnglish'] = TranslitHelper.transliterate_marathi_to_english(det)
-                                             page_data['boothAddressKannada'] = TranslitHelper.transliterate_marathi_to_kannada(det)
-                                         else:
-                                             page_data['boothAddressEnglish'] = det
-                                             page_data['boothAddressKannada'] = TranslitHelper.translate_to_kannada(det)
-                                     except: pass
-                                     break
-                 except: pass
-
-        # Process Cells
-        for cell_info in cells_to_process:
-            result = _extract_cell_internal(
-                page=page,
-                page_num=page_num,
-                cell_info=cell_info,
-                config=config,
-                extraction_limits=extraction_limits, 
-                processors=processors,
-                master_page_img=master_page_img,
-                master_page_scale=master_page_scale
-            )
-            
-            if result and not result.get('skipped'):
-                for pk, pv in page_data.items():
-                    result[pk] = pv
-                
-                try:
-                    name_marathi = result.get('name', '')
-                    if name_marathi:
-                        eng_name = TranslitHelper.transliterate_marathi_to_english(name_marathi)
-                        result['nameEnglish'] = eng_name
-                        
-                        # PRIORITY: High-accuracy offline transliteration from Marathi
-                        if any('\u0900' <= char <= '\u097F' for char in name_marathi):
-                            result['nameKannada'] = TranslitHelper.transliterate_marathi_to_kannada(name_marathi)
-                        else:
-                            # Fallback: Translate from English (Google / ITRANS)
-                            result['nameKannada'] = TranslitHelper.translate_to_kannada(eng_name)
-                    
-                    rel_name_marathi = result.get('relativeName', '')
-                    if rel_name_marathi:
-                        eng_rel_name = TranslitHelper.transliterate_marathi_to_english(rel_name_marathi)
-                        result['relativeNameEnglish'] = eng_rel_name
-                        
-                        # PRIORITY: High-accuracy offline transliteration from Marathi
-                        if any('\u0900' <= char <= '\u097F' for char in rel_name_marathi):
-                            result['relativeNameKannada'] = TranslitHelper.transliterate_marathi_to_kannada(rel_name_marathi)
-                        else:
-                            # Fallback: Translate from English (Google / ITRANS)
-                            result['relativeNameKannada'] = TranslitHelper.translate_to_kannada(eng_rel_name)
-                            
-                except Exception as e:
-                    print(f"      Translation error in worker: {e}")
-                    pass
-            
-            page_results.append(result)
-            
-        doc.close()
-        return page_results
-        
-    except Exception as e:
-        print(f"CRITICAL ERROR in page worker {page_num}: {e}")
-        import traceback
-        traceback.print_exc()
-        return []
-
-
-def extract_grid_vertical_enhanced(pdf_bytes, config, pdf_path=None):
-    """
-    Enhanced extraction with local OCR - OPTIMIZED FOR LARGE FILES
-    Refactored to process by PAGE instead of by CELL to reduce overhead.
-    """
-    import time
-    import tempfile
-    import multiprocessing as mp
-    
-    # Start timing
-    start_time = time.time()
-    
-    print("=" * 60)
-    print("ENHANCED EXTRACTION (Optimized) - Page Level Parallelism")
-    print("=" * 60)
-    
-    # Ensure we have a file path (required for efficient multiprocessing)
-    temp_file = None
-    if not pdf_path:
-        print("WARNING: No PDF path provided, creating temp file for workers...")
-        temp_fd, temp_path = tempfile.mkstemp(suffix='.pdf')
-        with os.fdopen(temp_fd, 'wb') as f:
-            f.write(pdf_bytes)
-        pdf_path = temp_path
-        temp_file = temp_path
-    
-    try:
-        # Open PDF to plan tasks
-        doc = fitz.open(pdf_path)
-        total_pages = len(doc)
-        print(f"PDF opened: {total_pages} pages")
-        
-        # Calculate valid page range
-        skip_start = config.get('skipPagesStart', 0)
-        skip_end = config.get('skipPagesEnd', 0)
-        start_page = skip_start
-        end_page = total_pages - skip_end
-        
-        print(f"Processing pages {start_page + 1} to {end_page}")
-        
-        # Prepare Config
-        worker_config = {
-            'grid': config.get('grid', {}),
-            'cellTemplate': config.get('cellTemplate', {}),
-            'pageTemplate': config.get('pageTemplate', {}),
-            'skipHeaderHeight': config.get('skipHeaderHeight', 0),
-            'skipFooterHeight': config.get('skipFooterHeight', 0),
-            'prabhag': config.get('prabhag', '') or config.get('Prabhag', ''), # Handle case variants
-            'boothNo': config.get('boothNo', '') or config.get('BoothNo', ''), # Handle case variants
-            'boothName': config.get('boothName', '') or config.get('BoothName', ''),
-            'boothNameKannada': config.get('boothNameKannada', '') or config.get('BoothNameKannada', ''),
-            'performanceMode': config.get('performanceMode', 'balanced')
-        }
-        
-        print(f"      DEBUG: Passing Prabhag='{worker_config['prabhag']}', BoothNo='{worker_config['boothNo']}' to workers")
-        
-        # PREPARE TASKS BY PAGE
-        work_items = []
-        
-        for page_num in range(start_page, end_page):
-            # Create Task for process_page function
-            work_items.append((
-                pdf_path,
-                page_num,
-                worker_config,
-                config.get('cellTemplate', {}), # template argument for process_page
-                config.get('boxDetectorConfig') # Pass box detector config if available
-            ))
-            
-        print(f"\nCreated {len(work_items)} page tasks (OPTIMIZED)")
-        print(f"Starting parallel processing with {CPU_WORKERS} workers...\n")
-        
-        # EXECUTE PARALLEL
-        parallel_start = time.time()
-        results_flat = []
-        
-        max_workers = CPU_WORKERS
-        if max_workers > 1:
-            try:
-                # Pass initializer to create OCR Processor once per worker
-                with mp.Pool(processes=max_workers, initializer=init_worker) as pool:
-                    # We use starmap to unpack arguments
-                    # process_page needs to be top-level pickleable. It is.
-                    map_results = pool.starmap(process_page, work_items)
-                    
-                    # Flatten results (each process_page returns a list of voters)
-                    for res_list in map_results:
-                        if res_list:
-                            results_flat.extend(res_list)
-            except Exception as e:
-                print(f"Parallel execution failed: {e}")
-        else:
-             results_flat = [item for t in work_items for item in process_single_page_worker(t)]
-
-        print(f"Parallel time: {time.time() - parallel_start:.2f}s")
-        
-        # AGGREGATE STATS
-        extracted_data = []
-        stats = {'total_cells': 0, 'cells_skipped': 0}
-
-        # Memory optimization: Process results in batches to reduce memory usage
-        batch_size = 1000
-        for i, res in enumerate(results_flat):
-            if not res: continue
-            stats['total_cells'] += 1
-
-            if res.get('skipped', False):
-                stats['cells_skipped'] += 1
-                # Aggregate sub-stats
-                for k,v in res.get('stats', {}).items():
-                     stats[k] = stats.get(k, 0) + v
-            else:
-                extracted_data.append(res)
-                for k,v in res.get('stats', {}).items():
-                     stats[k] = stats.get(k, 0) + v
-
-            # Memory optimization: Force garbage collection periodically
-            if i % batch_size == 0 and i > 0:
-                gc.collect()
-        
-        # Sort results by Serial No primarily, fallback to physical order
-        def get_sort_key(x):
-            s = x.get('serialNo')
-            if s and isinstance(s, str):
-                # Faster numeric extraction
-                digits = "".join(filter(str.isdigit, s))
-                if digits: return (0, int(digits))
-            return (1, x.get('page', 0), x.get('row', 0), x.get('col', 0))
-
-        extracted_data.sort(key=get_sort_key)
-        
-        total_time = time.time() - start_time
-        print(f"Total Time: {total_time:.2f}s")
-        print(f"Extracted: {len(extracted_data)}/{stats['total_cells']}")
-        
-        return {
-            'extracted_data': extracted_data,
-            'stats': {
-                'records_extracted': len(extracted_data),
-                'cells_processed': stats['total_cells'],
-                'cells_skipped': stats['cells_skipped'],
-                'extraction_time_seconds': round(total_time, 2)
-            }
-        }
-        
-    finally:
-        # Cleanup temp file if we created one
-        if temp_file and os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except: pass
-
-
-def extract_grid_vertical(pdf_bytes, config, pdf_path=None):
-    """
-    Main extraction function - uses enhanced version with local OCR
-    
-    Returns:
-        If enhanced version returns dict with stats, extract just the data list
-        Otherwise returns the list directly for backward compatibility
-    """
-    result = extract_grid_vertical_enhanced(pdf_bytes, config, pdf_path=pdf_path)
-    
-    # If result is a dict with stats, return it as-is (new format)
-    if isinstance(result, dict) and 'extracted_data' in result:
-        return result
-    
-    # Otherwise return result directly (backward compatibility)
-    return result
-
-
-def clean_voter_id(text):
-    """
-    Clean and normalize voter ID text (fallback method)
-    
-    Args:
-        text: Raw OCR text
-    
-    Returns:
-        Cleaned voter ID text
-    """
-    if not text:
-        return ""
-    
-    # Remove extra whitespace
-    text = ' '.join(text.split())
-    
-    # Remove common OCR errors
-    text = text.replace('\n', ' ').replace('\r', ' ')
-    
-    # Try to extract voter ID pattern (e.g., NOW1234567)
-    # Common patterns: 3 letters followed by 7 digits
-    pattern = r'[A-Z]{3}\d{7}'
-    match = re.search(pattern, text.upper())
-    if match:
-        cleaned = match.group(0)
+# --------------------------------------------------------------------------
+# Tesseract location
+# --------------------------------------------------------------------------
+def _configure_tesseract():
+    cmd = os.getenv('TESSERACT_CMD')
+    if cmd:
+        pytesseract.pytesseract.tesseract_cmd = cmd
+        return
+    if os.name == 'nt':
+        candidates = [r'C:\Program Files\Tesseract-OCR\tesseract.exe',
+                      r'C:\Program Files (x86)\Tesseract-OCR\tesseract.exe',
+                      r'C:\Tesseract-OCR\tesseract.exe']
     else:
-        # If no pattern match, return cleaned text
-        cleaned = text.strip()
-    
-    # Remove trailing underscores (common OCR error)
-    cleaned = cleaned.rstrip('_').strip()
-    
-    return cleaned
+        candidates = ['/usr/bin/tesseract', '/usr/local/bin/tesseract', '/bin/tesseract']
+    for path in candidates:
+        if os.path.exists(path):
+            pytesseract.pytesseract.tesseract_cmd = path
+            return
+
+
+_configure_tesseract()
+
+OCR_LANG = os.getenv('OCR_LANG', 'eng')
+VERBOSE = os.getenv('EXTRACTOR_VERBOSE', 'false').lower() == 'true'
+# Text lines whose OCR confidence is below this are read again, enlarged
+REREAD_CONFIDENCE = float(os.getenv('REREAD_CONFIDENCE', '86'))
+
+
+def _log(msg):
+    if VERBOSE:
+        print(msg)
+
+
+def get_worker_count():
+    """Parallel OCR jobs. Defaults to every CPU core; override with OCR_WORKERS."""
+    try:
+        configured = int(os.getenv('OCR_WORKERS', '0'))
+    except ValueError:
+        configured = 0
+    return max(1, configured or (os.cpu_count() or 4))
+
+
+# --------------------------------------------------------------------------
+# Patterns
+# --------------------------------------------------------------------------
+EPIC_RE = re.compile(r'[A-Z]{3}[0-9]{7}')
+EPIC_FULL_RE = re.compile(r'^[A-Z]{3}[0-9]{7}$')
+
+_SEP = r'[\s:;=\-\u2013\u2014.|,]*'
+NAME_RE = re.compile(r'^name\b' + _SEP + r'(.*)$', re.I)
+REL_RE = re.compile(r"^(father|husband|mother|others?|wife|guardian)\s*'?\s*s?\b\s*(?:name\b)?" + _SEP + r'(.*)$', re.I)
+REL_TAIL_RE = re.compile(r"^'?s\s+name\b" + _SEP + r'(.*)$', re.I)        # label start lost: "'s Name: X"
+HOUSE_RE = re.compile(r'^(?:house|h)\s*\.?\s*(?:number|num|no)\b\.?' + _SEP + r'(.*)$', re.I)
+AGE_RE = re.compile(r'\bage\b\W{0,4}([0-9OoIlSsBZ|]{1,3})(?![A-Za-z0-9])', re.I)
+AGE_BEFORE_GENDER_RE = re.compile(r'(\d{2,3})\W{0,4}(?:gender|sex)\b', re.I)
+GENDER_RE = re.compile(r'\b(?:gender|[gc]end[ae]r|sex)\b\W{0,4}([A-Za-z]+(?:\s+[A-Za-z]+)?)', re.I)
+ANY_LABEL_RE = re.compile(r'\b(?:name|age|gender|house)\b', re.I)
+
+PHOTO_TOKENS = {'photo', 'phot0', 'pholo', 'available', 'availabe', 'avaiable', 'avallable', 'not'}
+WATERMARK_TOKENS = {'ELECTION', 'COMMISSION', 'ELECTORAL'}
+OCR_DIGIT_FIX = str.maketrans('OoIl|SsBZ', '001115582')
+EPIC_LETTER_FIX = str.maketrans('0125868', 'OIZSBGB')
+EPIC_DIGIT_FIX = str.maketrans('OQDILZSGBT', '0001125687')
+HOUSE_MISREADS = {'RIOT': 'PLOT', 'PIOT': 'PLOT', 'PLDT': 'PLOT', 'FLOT': 'PLOT',
+                  'FIAT': 'FLAT', 'ELAT': 'FLAT', '8LOCK': 'BLOCK', 'BLOK': 'BLOCK',
+                  'ROON': 'ROOM', 'RDOM': 'ROOM', 'SECTDR': 'SECTOR'}
+
+# Lift a faint grey watermark to white before OCR; real ink is far darker.
+_LIGHTEN_LUT = [v if v < 200 else 255 for v in range(256)]
+
+
+# --------------------------------------------------------------------------
+# Words: text layer or OCR
+# --------------------------------------------------------------------------
+# A word is a tuple (x0, y0, x1, y1, text, conf) in PDF points. conf is 0-100.
+
+def _text_layer_words(page):
+    words = []
+    for w in page.get_text('words'):
+        text = w[4].strip()
+        if text:
+            words.append((w[0], w[1], w[2], w[3], text, 100.0))
+    return words
+
+
+def _text_layer_usable(words):
+    """Trust the text layer only if it really contains voter data."""
+    if len(words) < 12:
+        return False
+    joined = ' '.join(w[4] for w in words)
+    if EPIC_RE.search(joined.upper()):
+        return True
+    return len(ANY_LABEL_RE.findall(joined)) >= 4
+
+
+def _choose_zoom(page, mode):
+    """
+    Render scale for OCR. A scanned page is rendered at the resolution of its
+    embedded scan: anything higher only interpolates pixels and makes OCR
+    slower without adding information.
+    """
+    page_w, page_h = page.rect.width, page.rect.height
+    zoom = None
+    try:
+        images = page.get_images(full=True)
+        if images:
+            img_w, img_h = max(((i[2], i[3]) for i in images), key=lambda s: s[0] * s[1])
+            if img_h and page_h and abs((img_w / img_h) - (page_w / page_h)) < 0.08:
+                zoom = img_w / page_w                       # full-page scan
+    except Exception:
+        pass
+    if zoom is None:
+        zoom = 300 / 72.0                                   # vector page without text
+    max_px = 3200 if mode == 'fast' else 4200
+    min_px = 1700
+    width_px = page_w * zoom
+    if width_px > max_px:
+        zoom = max_px / page_w
+    elif width_px < min_px:
+        zoom = min_px / page_w
+    return zoom
+
+
+def _render_page(page, mode):
+    """Render a page to a greyscale PIL image. MAIN THREAD ONLY (MuPDF is not thread safe)."""
+    zoom = _choose_zoom(page, mode)
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
+    img = Image.frombytes('L', (pix.width, pix.height), pix.samples)
+    return img.point(_LIGHTEN_LUT), zoom
+
+
+def _ocr_words(img, zoom, psm=11, origin=(0.0, 0.0), extra=''):
+    """Run Tesseract once on an image and return words in PDF coordinates."""
+    img.format = 'BMP'  # uncompressed hand-off to Tesseract (faster than PNG)
+    data = pytesseract.image_to_data(img, lang=OCR_LANG, config=f'--psm {psm} {extra}'.strip(),
+                                     output_type=pytesseract.Output.DICT)
+    ox, oy = origin
+    words = []
+    for i, raw in enumerate(data['text']):
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            conf = float(data['conf'][i])
+        except (TypeError, ValueError):
+            conf = 0.0
+        if conf < 0:
+            continue
+        if not re.search(r'[A-Za-z0-9\u0900-\u097F:]', text):
+            continue                                        # border / speckle noise
+        left, top = data['left'][i], data['top'][i]
+        words.append((ox + left / zoom, oy + top / zoom,
+                      ox + (left + data['width'][i]) / zoom, oy + (top + data['height'][i]) / zoom,
+                      text, conf))
+    return words
+
+
+# --------------------------------------------------------------------------
+# Grid
+# --------------------------------------------------------------------------
+def _build_grid(config):
+    grid = config.get('grid') or {}
+    rows = max(1, int(grid.get('rows', 1) or 1))
+    cols = max(1, int(grid.get('columns', 1) or 1))
+    x, y = float(grid.get('x', 0) or 0), float(grid.get('y', 0) or 0)
+    width, height = float(grid.get('width', 0) or 0), float(grid.get('height', 0) or 0)
+
+    def bounds(positions, count, start, size):
+        if isinstance(positions, list) and len(positions) == count + 1:
+            vals = [float(p) for p in positions]
+            if all(b > a for a, b in zip(vals, vals[1:])):
+                return vals
+        return [start + i * size / count for i in range(count + 1)]
+
+    return bounds(grid.get('colPositions'), cols, x, width), bounds(grid.get('rowPositions'), rows, y, height)
+
+
+def _detect_row_shift(words, col_bounds, row_bounds):
+    """
+    The grid is drawn once but pages (or the drawing itself) can sit a little
+    higher or lower than the text. Find the vertical shift that makes the rows
+    fit this page. Returns 0 when the grid already fits.
+
+    Two signals are used:
+      - anchors: every voter box has one EPIC number and one "Name" label, and
+        they must land in the SAME row (in the order this roll prints them)
+      - cuts: no line of text should be sliced by a row boundary
+    """
+    if len(row_bounds) < 3:
+        return 0.0
+    pitch = (row_bounds[-1] - row_bounds[0]) / (len(row_bounds) - 1)
+    lo, hi = row_bounds[0] - pitch / 2, row_bounds[-1] + pitch / 2
+    inside = [w for w in words
+              if col_bounds[0] <= (w[0] + w[2]) / 2 <= col_bounds[-1] and lo <= (w[1] + w[3]) / 2 <= hi
+              and (w[3] - w[1]) < pitch / 2]
+    if len(inside) < 10:
+        return 0.0
+    spans = [(w[1], w[3]) for w in inside]
+
+    def row_of(y, dy):
+        return bisect.bisect_right(row_bounds, y - dy) - 1
+
+    def cut_count(dy):
+        n = 0
+        for y0, y1 in spans:
+            idx = bisect.bisect_left(row_bounds, y0 + 1.0 - dy)
+            if idx < len(row_bounds) and row_bounds[idx] + dy < y1 - 1.0:
+                n += 1
+        return n
+
+    # Anchors per column: each voter is an EPIC number, a "Name" label line and
+    # an Age/Gender line. All three must fall into the same row.
+    n_cols = len(col_bounds) - 1
+    by_col = {}
+    for w in inside:
+        c = bisect.bisect_right(col_bounds, (w[0] + w[2]) / 2) - 1
+        if 0 <= c < n_cols:
+            by_col.setdefault(c, []).append(w)
+    col_anchors, directions = [], []
+    for col_words in by_col.values():
+        epics = sorted((w[1] + w[3]) / 2 for w in col_words
+                       if EPIC_RE.search(re.sub(r'[^A-Z0-9]', '', w[4].upper())))
+        lines = _group_lines(col_words)
+        names = sorted(line['cy'] for line in lines if NAME_RE.match(_normalise_line(line['text'])))
+        ages = sorted(line['cy'] for line in lines if _parse_age(line['text']) or GENDER_RE.search(line['text']))
+        if epics and names:
+            col_anchors.append((epics, names, ages))
+            for e in epics:
+                nearest = min(names, key=lambda n: abs(n - e))
+                directions.append(1 if nearest > e else -1)
+
+    blocks = []                                             # (top y, bottom y) of each voter's anchors
+    if directions:
+        below = sum(directions) >= 0                      # this roll prints the Name label below the EPIC
+        for epics, names, ages in col_anchors:
+            for i, e in enumerate(epics):
+                partner = [n for n in names if (n > e if below else n < e)]
+                if not partner:
+                    continue
+                n = min(partner) if below else max(partner)
+                ys = [e, n]
+                limit = epics[i + 1] if below and i + 1 < len(epics) else float('inf')
+                later = [a for a in ages if max(e, n) < a < limit]
+                if later:
+                    ys.append(min(later))
+                blocks.append((min(ys), max(ys)))
+
+    def anchor_score(dy):
+        return sum(1 for top, bottom in blocks if row_of(top, dy) == row_of(bottom, dy) >= 0)
+
+    base_score, base_cuts = anchor_score(0.0), cut_count(0.0)
+    if base_score >= len(blocks) and base_cuts < 3:
+        return 0.0                                          # grid already fits
+
+    candidates = [0.0]
+    for k in range(1, int(pitch * 0.5 / 2) + 1):
+        candidates += [2.0 * k, -2.0 * k]
+    scored = {dy: (anchor_score(dy), -cut_count(dy)) for dy in candidates}
+    best = max(scored.values())
+    if best <= (base_score, -base_cuts):
+        return 0.0
+
+    # Take the run of equally good shifts closest to zero and use its middle, so
+    # row boundaries sit in the white gap between two voters, not against text.
+    winners = sorted(dy for dy, s in scored.items() if s == best)
+    runs, run = [], [winners[0]]
+    for dy in winners[1:]:
+        if dy - run[-1] <= 2.0:
+            run.append(dy)
+        else:
+            runs.append(run)
+            run = [dy]
+    runs.append(run)
+    nearest = min(runs, key=lambda r: min(abs(v) for v in r))
+    return nearest[len(nearest) // 2]
+
+
+# --------------------------------------------------------------------------
+# Cell parsing
+# --------------------------------------------------------------------------
+def _group_lines(words):
+    """Cluster words into text lines (top to bottom, each line left to right)."""
+    lines = []
+    for w in sorted(words, key=lambda w: (w[1] + w[3]) / 2):
+        cy, h = (w[1] + w[3]) / 2, w[3] - w[1]
+        if lines and abs(cy - lines[-1]['cy']) < max(3.0, 0.55 * lines[-1]['h']):
+            line = lines[-1]
+            line['words'].append(w)
+            line['cy'] += (cy - line['cy']) / len(line['words'])
+            line['h'] = max(line['h'], h)
+        else:
+            lines.append({'cy': cy, 'h': h, 'words': [w]})
+    out = []
+    for line in lines:
+        ws = sorted(line['words'], key=lambda w: w[0])
+        out.append({'text': ' '.join(w[4] for w in ws), 'x0': ws[0][0], 'cy': line['cy'],
+                    'conf': _line_conf(ws), 'words': ws})
+    return out
+
+
+def _line_conf(words):
+    confs = [w[5] for w in words if re.search(r'[A-Za-z0-9]', w[4])]
+    return min(confs) if confs else 100.0
+
+
+def _fix_bar_letters(text):
+    """
+    A thin sans-serif capital I is often read as | ! ] [ or 1. Inside a word
+    those can only be a letter, so put the letter back.
+    """
+    def fix(match):
+        word = match.group(0)
+        if not re.search(r'[|!\]\[1]', word) or len(re.findall(r'[A-Za-z]', word)) < 2:
+            return word
+        upper = sum(c.isupper() for c in word) >= sum(c.islower() for c in word)
+        word = re.sub(r'[|!\]\[]+(?=[Ii])|(?<=[Ii])[|!\]\[]+', '', word)   # "J!I" / "I|" is one letter read twice
+        word = re.sub(r'([|!\]\[])[|!\]\[]+', r'\1', word)
+        word = re.sub(r'[!\]\[]', 'I' if upper else 'i', word)
+        word = re.sub(r'\|', 'I' if upper else 'l', word)
+        return re.sub(r'(?<=[A-Za-z])1(?=[A-Za-z]|$)', 'I' if upper else 'l', word)
+    return re.sub(r'[A-Za-z|!\]\[1]+', fix, text)
+
+
+def _normalise_line(text):
+    text = text.replace('\u2019', "'").replace('\u2018', "'").replace('`', "'")
+    return re.sub(r"^[^A-Za-z0-9\u0900-\u097F']+", '', text).strip()
+
+
+def _fuzzy_first_word(text, targets, cutoff):
+    m = re.match(r"([A-Za-z]+)", text)
+    if not m:
+        return None, None
+    word = m.group(1).lower()
+    best = difflib.get_close_matches(word, targets, n=1, cutoff=cutoff)
+    return (best[0], text[m.end():]) if best else (None, None)
+
+
+def _classify_line(text):
+    """Return (kind, value, extra). kind: name / relative / house / None."""
+    t = _normalise_line(text)
+    if not t:
+        return None, '', ''
+
+    m = REL_RE.match(t)
+    if m:
+        return 'relative', m.group(2), m.group(1)
+    m = REL_TAIL_RE.match(t)
+    if m:
+        return 'relative', m.group(1), ''
+    m = NAME_RE.match(t)
+    if m:
+        return 'name', m.group(1), ''
+    m = HOUSE_RE.match(t)
+    if m:
+        return 'house', m.group(1), ''
+
+    # OCR-damaged labels ("Falher's Name:", "Fusband's Name", "Nane :", "Hause Number")
+    label, rest = _fuzzy_first_word(t, ['father', 'husband', 'mother', 'fathers', 'husbands', 'mothers'], 0.75)
+    if label:
+        m = re.match(r"\s*'?\s*s?\s*(?:[A-Za-z]{3,5}\b)?\s*[:;=]" + _SEP + r'(.*)$', rest)
+        if m:
+            return 'relative', m.group(1), label.rstrip('s')
+    label, rest = _fuzzy_first_word(t, ['name'], 0.74)
+    if label:
+        m = re.match(r'\s*[:;=]' + _SEP + r'(.*)$', rest)      # needs a separator: "Nana Patil" is a name
+        if m:
+            return 'name', m.group(1), ''
+    label, rest = _fuzzy_first_word(t, ['house'], 0.74)
+    if label:
+        m = re.match(r'\s*(?:n\w{1,6})\b\.?' + _SEP + r'(.*)$', rest, re.I)
+        if m:
+            return 'house', m.group(1), ''
+    return None, '', ''
+
+
+def _clean_house(value, from_ocr):
+    """House number: keep it as printed (alphanumeric, '/', '-', Devanagari)."""
+    if not value:
+        return ''
+    value = TranslitHelper.normalize_digits(value)
+    value = re.split(r'[\s,]*\b(?:Photo|Available|Age|Gender)\b', value, flags=re.I)[0]
+    value = re.sub(r'[^A-Za-z0-9\s/\-.,#()\u0900-\u097F]', ' ', value)
+    value = ' '.join(value.split()).strip(' :-.|,#')
+    if from_ocr:
+        for wrong, right in HOUSE_MISREADS.items():
+            value = re.sub(rf'\b{wrong}\b', right, value, flags=re.I)
+        # tightly printed "GALLI NO" / "LANE NO" is often read as one word
+        value = re.sub(r'\b(galli|gali|lane|plot|flat|room|block|sector|ward|line)(no)\b', r'\1 \2',
+                       value, flags=re.I)
+    has_digit = any(c.isdigit() for c in value)
+    letters = sum(1 for c in value if c.isalpha())
+    return value if (has_digit or letters >= 3) else ''
+
+
+def _parse_age(text):
+    m = AGE_RE.search(text)
+    candidates = []
+    if m:
+        candidates.append(m.group(1).translate(OCR_DIGIT_FIX))
+    m = AGE_BEFORE_GENDER_RE.search(text)
+    if m:
+        candidates.append(m.group(1))
+    for c in candidates:
+        if c.isdigit() and 18 <= int(c) <= 120:
+            return str(int(c))
+    return ''
+
+
+def _find_epic(words, cell):
+    """
+    Find the EPIC number among a cell's words.
+    Returns (epic, confidence 0-1, word indexes to drop from the text).
+    """
+    cx0, cy0, cx1, cy1 = cell
+    exp_x, exp_y = cx0 + (cx1 - cx0) * 0.78, cy0 + (cy1 - cy0) * 0.12
+    best = None
+
+    def offer(epic, conf, idxs, w):
+        nonlocal best
+        dist = abs((w[0] + w[2]) / 2 - exp_x) + abs((w[1] + w[3]) / 2 - exp_y)
+        key = (-conf, dist)
+        if best is None or key < best[0]:
+            best = (key, epic, conf, idxs)
+
+    cleaned = [re.sub(r'[^A-Z0-9]', '', w[4].upper()) for w in words]
+    for i, (w, c) in enumerate(zip(words, cleaned)):
+        if not c:
+            continue
+        m = EPIC_RE.findall(c)
+        if m:
+            offer(m[-1], max(0.5, w[5] / 100.0), [i], w)
+            continue
+        # "UZZ 8568321" split into two words on the same line
+        if i + 1 < len(words) and re.fullmatch(r'[A-Z]{3}', c) and re.fullmatch(r'[0-9]{7}', cleaned[i + 1]):
+            n = words[i + 1]
+            if abs((w[1] + w[3]) - (n[1] + n[3])) / 2 < (w[3] - w[1]):
+                offer(c + cleaned[i + 1], max(0.5, min(w[5], n[5]) / 100.0), [i, i + 1], w)
+                continue
+        # Right length, a character or two misread (O/0, B/8, I/1 ...)
+        if len(c) == 10:
+            prefix, suffix = c[:3], c[3:]
+            if sum(ch.isalpha() for ch in prefix) >= 2 and sum(ch.isdigit() for ch in suffix) >= 5:
+                fixed = prefix.translate(EPIC_LETTER_FIX) + suffix.translate(EPIC_DIGIT_FIX)
+                if EPIC_FULL_RE.match(fixed):
+                    offer(fixed, min(0.6, w[5] / 100.0), [i], w)
+    if best is None:
+        return '', 0.0, []
+    return best[1], best[2], best[3]
+
+
+def _find_serial(words, cell, name_line_y):
+    """
+    The voter's serial number as printed in the roll: the number in the box at
+    the top-left of the cell, above the "Name" line.
+    """
+    cx0, cy0, cx1, cy1 = cell
+    limit_y = (name_line_y - 4) if name_line_y is not None else cy0 + (cy1 - cy0) * 0.25
+    limit_x = cx0 + (cx1 - cx0) * 0.62
+    best = None
+    for w in words:
+        if (w[1] + w[3]) / 2 >= limit_y or (w[0] + w[2]) / 2 >= limit_x:
+            continue
+        token = TranslitHelper.normalize_digits(w[4]).strip('[](){}|.,:;_-— ')
+        if re.fullmatch(r'\d{1,5}', token) and int(token) > 0:
+            if best is None or w[5] > best[1]:
+                best = (str(int(token)), w[5])
+    return best[0] if best else ''
+
+
+def _reocr_serial(img, zoom, cell, fields_cfg, scale):
+    """Read just the serial-number box again, enlarged, digits only."""
+    try:
+        box = fields_cfg.get('serialNo')
+        if isinstance(box, dict) and box.get('width', 0) > 5:
+            rect = _field_box_rect(box, cell, scale[0], scale[1], pad=0)
+        else:
+            w, h = cell[2] - cell[0], cell[3] - cell[1]
+            rect = (cell[0] + w * 0.03, cell[1] + h * 0.045, cell[0] + w * 0.38, cell[1] + h * 0.17)
+        crop, _ = _crop(img, zoom, rect, 3)
+        if crop is None:
+            return ''
+        crop.format = 'BMP'
+        for psm in (7, 8):
+            raw = pytesseract.image_to_string(crop, lang=OCR_LANG,
+                                              config=f'--psm {psm} -c tessedit_char_whitelist=0123456789')
+            digits = re.sub(r'\D', '', raw)
+            if 1 <= len(digits) <= 5 and int(digits) > 0:
+                return str(int(digits))
+    except Exception as e:
+        _log(f'      serial re-OCR failed: {e}')
+    return ''
+
+
+def _repair_serials(records):
+    """
+    Serial numbers run upwards through the roll, so neighbours can confirm or
+    restore one that was not read:
+      - a number sitting between N and N+2 must be N+1
+      - a gap of k unread numbers between N and N+k+1 is filled in order
+    Real gaps in the roll (deleted voters) are left exactly as printed.
+    records must be in reading order. Returns how many values were inferred.
+    """
+    values = []
+    for rec in records:
+        s = str(rec.get('serialNo') or '')
+        values.append(int(s) if s.isdigit() else None)
+    n, inferred = len(values), set()
+
+    for i in range(1, n - 1):                       # misread between two good neighbours
+        a, b = values[i - 1], values[i + 1]
+        if a is not None and b is not None and b - a == 2 and values[i] != a + 1:
+            values[i] = a + 1
+            inferred.add(i)
+
+    i = 0
+    while i < n:                                    # runs of unread numbers
+        if values[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and values[j] is None:
+            j += 1
+        before = values[i - 1] if i > 0 else None
+        after = values[j] if j < n else None
+        if before is not None and after is not None:
+            if after - before == j - i + 1:
+                for k in range(i, j):
+                    values[k] = before + (k - i + 1)
+                    inferred.add(k)
+        elif before is not None and i >= 2 and values[i - 2] == before - 1:
+            for k in range(i, j):                   # end of the roll, numbering was consecutive
+                values[k] = before + (k - i + 1)
+                inferred.add(k)
+        elif after is not None and j + 1 < n and values[j + 1] == after + 1 and after - (j - i) >= 1:
+            for k in range(i, j):                   # start of the roll
+                values[k] = after - (j - k)
+                inferred.add(k)
+        i = j
+
+    for idx, rec in enumerate(records):
+        rec['serialNo'] = str(values[idx]) if values[idx] is not None else ''
+        rec.setdefault('metadata', {})['serial_inferred'] = idx in inferred
+    return len(inferred)
+
+
+def _words_in_box(words, rect):
+    x0, y0, x1, y1 = rect
+    inside = [w for w in words if x0 <= (w[0] + w[2]) / 2 <= x1 and y0 <= (w[1] + w[3]) / 2 <= y1]
+    return ' '.join(line['text'] for line in _group_lines(inside))
+
+
+def _field_box_rect(box, cell, scale_x, scale_y, pad=3.0):
+    return (cell[0] + box.get('x', 0) * scale_x - pad, cell[1] + box.get('y', 0) * scale_y - pad,
+            cell[0] + (box.get('x', 0) + box.get('width', 0)) * scale_x + pad,
+            cell[1] + (box.get('y', 0) + box.get('height', 0)) * scale_y + pad)
+
+
+def _filter_cell_words(words, cell, fields_cfg, scale, from_ocr):
+    """Drop the photo placeholder, watermark words and OCR speckle from a cell."""
+    cx0, cy0, cx1, cy1 = cell
+    cw = cx1 - cx0
+    photo_rect = None
+    if fields_cfg.get('photo'):
+        photo_rect = _field_box_rect(fields_cfg['photo'], cell, scale[0], scale[1], pad=0)
+
+    kept = []
+    for w in words:
+        mx, my = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        token = re.sub(r'[^a-z0-9]', '', w[4].lower())
+        if token in PHOTO_TOKENS and mx > cx0 + cw * 0.55:
+            continue                                        # "Photo Available" placeholder
+        if photo_rect and photo_rect[0] <= mx <= photo_rect[2] and photo_rect[1] <= my <= photo_rect[3] \
+                and not EPIC_RE.search(w[4].upper()):
+            continue
+        if w[4].upper() in WATERMARK_TOKENS:
+            continue
+        if from_ocr and w[5] < 25 and len(token) <= 2:
+            continue                                        # low-confidence speckle
+        kept.append(w)
+    return kept
+
+
+def _parse_cell(kept, cell, fields_cfg, scale, from_ocr):
+    """
+    Turn the (filtered) words of one grid cell into voter fields.
+    Returns None for an empty cell, else a dict of fields (missing ones are '').
+    """
+    cw = cell[2] - cell[0]
+    if sum(1 for w in kept if re.search(r'[A-Za-z\u0900-\u097F]{2,}', w[4])) < 2:
+        return None                                         # empty cell
+
+    epic, epic_conf, epic_idx = _find_epic(kept, cell)
+    text_words = [w for i, w in enumerate(kept) if i not in set(epic_idx)]
+    lines = _group_lines(text_words)
+
+    out = {'voterID': epic, 'epic_conf': epic_conf, 'name': '', 'relativeName': '', 'relationType': '',
+           'houseNo': '', 'age': '', 'gender': '', 'text_conf': 100.0,
+           'full_text': '\n'.join(line['text'] for line in lines)}
+    parts = {'name': [], 'relative': [], 'house': []}
+    current, label_x, confs = None, None, []
+    seen = set()                                            # labels found in this cell
+    name_line_y = None
+
+    for line in lines:
+        text = TranslitHelper.normalize_digits(line['text'])
+        kind, value, extra = _classify_line(text)
+
+        age = _parse_age(text)
+        gender_m = GENDER_RE.search(text)
+        if kind:
+            seen.add(kind)
+        if kind is None and (age or gender_m):
+            seen.add('agegender')
+            if age and not out['age']:
+                out['age'] = age
+            if gender_m and not out['gender']:
+                out['gender'] = TranslitHelper.map_gender(gender_m.group(1))
+            current = None
+            continue
+
+        if kind == 'name' and not parts['name']:
+            parts['name'].append(value)
+            name_line_y = line['cy']
+            current, label_x = 'name', line['x0']
+            confs.append(line['conf'])
+        elif kind == 'relative' or (kind == 'name' and not parts['relative']):
+            if not parts['relative']:
+                parts['relative'].append(value)
+                out['relationType'] = TranslitHelper.map_relation_type(extra)
+                confs.append(line['conf'])
+            current, label_x = 'relative', line['x0']
+        elif kind == 'house':
+            if not parts['house']:
+                parts['house'].append(value)
+            current, label_x = 'house', line['x0']
+        elif current in ('name', 'relative'):
+            # Wrapped name: same left margin as its label line, real letters only
+            if abs(line['x0'] - label_x) <= cw * 0.12 and re.search(r'[A-Za-z]{2,}', text):
+                parts[current].append(text)
+                confs.append(line['conf'])
+        elif current == 'house':
+            # Address wrapped onto the next line ("... LANE NO-" / "11")
+            if abs(line['x0'] - label_x) <= cw * 0.12 and re.search(r'[A-Za-z0-9]', text):
+                parts['house'].append(text)
+
+    out['serialNo'] = _find_serial(text_words, cell, name_line_y)
+    out['houseNo'] = _clean_house(' '.join(parts['house']), from_ocr)
+    name_raw, rel_raw = ' '.join(parts['name']), ' '.join(parts['relative'])
+    if from_ocr:
+        name_raw, rel_raw = _reconcile_names(_fix_bar_letters(name_raw), _fix_bar_letters(rel_raw))
+    out['name'] = TranslitHelper.clean_person_name(name_raw)
+    out['relativeName'] = TranslitHelper.clean_person_name(rel_raw)
+    if confs:
+        out['text_conf'] = min(confs)
+    out['is_voter'] = bool(epic or seen & {'name', 'relative'})
+
+    # Age / gender that sit on unusual lines
+    if not out['age'] or not out['gender']:
+        blob = TranslitHelper.normalize_digits(' '.join(line['text'] for line in lines))
+        if not out['age']:
+            out['age'] = _parse_age(blob)
+        if not out['gender']:
+            m = GENDER_RE.search(blob)
+            if m:
+                out['gender'] = TranslitHelper.map_gender(m.group(1))
+
+    # Fallback: boxes the user drew on the template
+    for key, box in fields_cfg.items():
+        if not isinstance(box, dict) or key in ('photo', 'voterID'):
+            continue
+        low = key.lower()
+        target = ('relativeName' if 'relative' in low else 'name' if 'name' in low else
+                  'houseNo' if 'house' in low else 'age' if 'age' in low else
+                  'gender' if 'gender' in low else None)
+        if not target or out[target]:
+            continue
+        label_kind = {'name': 'name', 'relativeName': 'relative', 'houseNo': 'house'}.get(target)
+        if label_kind in seen:
+            continue    # label was read and its value is simply empty: a fixed box would grab the wrong line
+        raw =_words_in_box(text_words, _field_box_rect(box, cell, scale[0], scale[1]))
+        if not raw:
+            continue
+        if target == 'name':
+            out['name'] = TranslitHelper.sanitize_name(raw)
+        elif target == 'relativeName':
+            rel = TranslitHelper.sanitize_name(raw, is_relative=True)
+            out['relativeName'] = TranslitHelper.apply_name_matching_heuristic(rel, out['name'])
+        elif target == 'houseNo':
+            m = HOUSE_RE.match(_normalise_line(raw))
+            out['houseNo'] = _clean_house(m.group(1) if m else raw, from_ocr)
+        elif target == 'age':
+            nums = [n for n in re.findall(r'\d{2,3}', TranslitHelper.normalize_digits(raw).translate(OCR_DIGIT_FIX))
+                    if 18 <= int(n) <= 120]
+            out['age'] = _parse_age(raw) or (nums[-1] if nums else '')
+        elif target == 'gender':
+            m = GENDER_RE.search(raw)
+            out['gender'] = TranslitHelper.map_gender(m.group(1) if m else raw)
+    return out
+
+
+def _letters(word):
+    return re.sub(r'[^a-z]', '', word.lower())
+
+
+def _is_garbled(word):
+    """An all-capitals word with a stray lowercase letter or symbol inside it is a misread."""
+    core = word.strip(".,'-")
+    uppers = sum(c.isupper() for c in core)
+    lowers = sum(c.islower() for c in core)
+    if uppers >= 3 and 1 <= lowers <= 2:
+        return True
+    return bool(re.search(r"[A-Za-z][^A-Za-z.'\-]+[A-Za-z]", core))
+
+
+def _reconcile_names(name, relative):
+    """
+    The relative's name usually repeats words of the voter's name (surname,
+    father's or husband's first name), so the two lines can correct each other:
+      - a word that lost a thin 'I' ("VJAY" / "VIJAY") takes the complete spelling
+      - a garbled word ("NATHAdJI") takes the clean reading of the same word
+    Words that are simply spelled differently in the roll are left alone.
+    """
+    n_words, r_words = name.split(), relative.split()
+    for i in range(len(n_words)):
+        for j in range(len(r_words)):
+            nw, rw = n_words[i], r_words[j]
+            a, b = _letters(nw), _letters(rw)
+            if a == b or len(a) < 3 or len(b) < 3:
+                continue
+            if a.replace('i', '') == b.replace('i', ''):
+                best = nw if len(a) >= len(b) else rw
+            elif a.replace('l', 'i') == b.replace('l', 'i') and a.count('ii') != b.count('ii'):
+                best = nw if a.count('ii') < b.count('ii') else rw      # "Gavii" / "Gavli"
+            elif _is_garbled(nw) != _is_garbled(rw) and \
+                    difflib.SequenceMatcher(None, a, b).ratio() >= 0.75:
+                best = rw if _is_garbled(nw) else nw
+            else:
+                continue
+            n_words[i], r_words[j] = best, best
+    return ' '.join(n_words), ' '.join(r_words)
+
+
+def _tokens(words):
+    return [w for w in sorted(words, key=lambda w: w[0]) if re.search(r'[A-Za-z0-9]', w[4])]
+
+
+def _token_key(word):
+    return _fix_bar_letters(word[4]).strip(':;.,')
+
+
+def _read_lines_stacked(boxes, img, zoom, up):
+    """
+    Cut the given line boxes out of the page, enlarge them and OCR them all in
+    ONE Tesseract call (stacked into a single image).
+    Returns, per box, the words read (PDF coordinates) or None.
+    """
+    results = [None] * len(boxes)
+    for start in range(0, len(boxes), 60):
+        strips, y, gap, margin = [], 12, 26, 12
+        for box in boxes[start:start + 60]:
+            crop, origin = _crop(img, zoom, box, up)
+            if crop is None:
+                strips.append(None)
+                continue
+            strips.append((crop, origin, y))
+            y += crop.height + gap
+        valid = [s for s in strips if s]
+        if not valid:
+            continue
+        canvas = Image.new('L', (max(s[0].width for s in valid) + 2 * margin, y + margin), 255)
+        for crop, origin, top in valid:
+            canvas.paste(crop, (margin, top))
+        try:
+            found = _ocr_words(canvas, 1.0, psm=6)
+        except Exception as e:
+            _log(f'      line re-OCR failed: {e}')
+            continue
+        scale = zoom * up
+        for offset, strip in enumerate(strips):
+            if not strip:
+                continue
+            crop, origin, top = strip
+            words = [(origin[0] + (w[0] - margin) / scale, origin[1] + (w[1] - top) / scale,
+                      origin[0] + (w[2] - margin) / scale, origin[1] + (w[3] - top) / scale, w[4], w[5])
+                     for w in found if top - 4 <= (w[1] + w[3]) / 2 <= top + crop.height + 4]
+            if words:
+                results[start + offset] = sorted(words, key=lambda w: w[0])
+    return results
+
+
+def _vote(readings, first_is_confident=False):
+    """
+    Combine several readings of the same line (the first one is the original
+    page reading). Word by word, the spelling most readings agree on wins;
+    confidence only breaks ties.
+    """
+    token_lists = [_tokens(r) for r in readings]
+    token_lists = [t for t in token_lists if t]
+    if not token_lists:
+        return None
+    if len(token_lists) == 1:
+        return token_lists[0]
+
+    # Same characters, different spacing ("GALLINO 9" / "GALLI NO 9"): trust the spaces
+    by_text = {}
+    for t in token_lists:
+        by_text.setdefault(''.join(_token_key(w) for w in t), []).append(t)
+    majority = max(by_text.values(), key=len)
+    if len(majority) >= 2 and len({len(t) for t in majority}) > 1:
+        return max(majority, key=len)
+
+    first = token_lists[0]
+    if first_is_confident:
+        # The page reading was good: other readings may correct a word, never remove one
+        token_lists = [t for t in token_lists if len(t) == len(first)]
+        if len(token_lists) == 1:
+            return first
+
+    counts = Counter(len(t) for t in token_lists)
+    common_len, freq = counts.most_common(1)[0]
+    same = [t for t in token_lists if len(t) == common_len]
+    if freq == 1:
+        return max(token_lists, key=_line_conf)             # nothing lines up: best overall reading
+
+    chosen = []
+    for position in range(common_len):
+        candidates = [t[position] for t in same]
+        votes = Counter(_token_key(c) for c in candidates)
+        top = max(votes.values())
+        finalists = [c for c in candidates if votes[_token_key(c)] == top]
+        best = max(finalists, key=lambda c: c[5])
+        if top >= 2:                                        # confirmed by a second reading
+            best = best[:5] + (max(best[5], 85.0),)
+        chosen.append(best)
+    return chosen
+
+
+def _refine_low_confidence_lines(cell_words, img, zoom, threshold=None, include=None):
+    """
+    Second look at text lines Tesseract was unsure about (or that `include`
+    selects). Each such line is read again enlarged 2x; if that disagrees with
+    the first reading it is read a third time at 3x and the readings vote.
+    cell_words: {cell key: [words]} - updated in place. Returns lines re-read.
+    """
+    threshold = REREAD_CONFIDENCE if threshold is None else threshold
+    jobs = []                                               # (cell key, line words, bbox)
+    for key, words in cell_words.items():
+        for line in _group_lines(words):
+            if line['conf'] < threshold or (include and include(line)):
+                ws = line['words']
+                jobs.append((key, ws, (min(w[0] for w in ws) - 6, min(w[1] for w in ws) - 5,
+                                       max(w[2] for w in ws) + 6, max(w[3] for w in ws) + 5)))
+    if not jobs:
+        return 0
+
+    second = _read_lines_stacked([j[2] for j in jobs], img, zoom, 2)
+    disputed = [i for i, (job, new) in enumerate(zip(jobs, second))
+                if new and [_token_key(w) for w in _tokens(new)] != [_token_key(w) for w in _tokens(job[1])]]
+    third = dict(zip(disputed, _read_lines_stacked([jobs[i][2] for i in disputed], img, zoom, 3))) if disputed else {}
+
+    for i, (key, old_ws, box) in enumerate(jobs):
+        readings = [r for r in (old_ws, second[i], third.get(i)) if r]
+        if len(readings) < 2:
+            continue
+        chosen = _vote(readings, first_is_confident=_line_conf(old_ws) >= threshold)
+        if not chosen:
+            continue
+        old_ids = {id(w) for w in old_ws}
+        cell_words[key] = [w for w in cell_words[key] if id(w) not in old_ids] + list(chosen)
+    return len(jobs)
+
+
+def _missing(fields):
+    return [k for k in ('voterID', 'name', 'relativeName', 'age', 'gender') if not fields.get(k)]
+
+
+# --------------------------------------------------------------------------
+# Targeted re-OCR of a single cell (only when something is missing)
+# --------------------------------------------------------------------------
+def _crop(img, zoom, rect, upscale):
+    left = max(0, int(rect[0] * zoom))
+    top = max(0, int(rect[1] * zoom))
+    right = min(img.width, int(rect[2] * zoom) + 1)
+    bottom = min(img.height, int(rect[3] * zoom) + 1)
+    if right - left < 8 or bottom - top < 8:
+        return None, (0, 0)
+    crop = img.crop((left, top, right, bottom))
+    if upscale != 1:
+        crop = crop.resize((int(crop.width * upscale), int(crop.height * upscale)), Image.LANCZOS)
+    return crop, (left / zoom, top / zoom)
+
+
+def _reocr_cell(img, zoom, cell, fields_cfg, scale, fields):
+    """Second look at one cell with an enlarged crop. Fills only what is missing."""
+    try:
+        crop, origin = _crop(img, zoom, (cell[0] + 2, cell[1] + 2, cell[2] - 2, cell[3] - 2), 2)
+        if crop is not None:
+            words = _ocr_words(crop, zoom * 2, psm=6, origin=origin)
+            again = _parse_cell(_filter_cell_words(words, cell, fields_cfg, scale, True),
+                                cell, fields_cfg, scale, True)
+            if again:
+                for key in ('name', 'relativeName', 'relationType', 'houseNo', 'age', 'gender'):
+                    if not fields.get(key) and again.get(key):
+                        fields[key] = again[key]
+                if not fields.get('voterID') and again.get('voterID'):
+                    fields['voterID'], fields['epic_conf'] = again['voterID'], again['epic_conf']
+    except Exception as e:
+        _log(f'      cell re-OCR failed: {e}')
+
+    if not fields.get('voterID'):
+        try:
+            box = fields_cfg.get('voterID')
+            if isinstance(box, dict) and box.get('width', 0) > 10:
+                rect = _field_box_rect(box, cell, scale[0], scale[1], pad=4)
+            else:
+                rect = (cell[0] + (cell[2] - cell[0]) * 0.45, cell[1], cell[2], cell[1] + (cell[3] - cell[1]) * 0.28)
+            crop, _ = _crop(img, zoom, rect, 3)
+            if crop is not None:
+                crop.format = 'BMP'
+                for psm in (7, 6, 11):
+                    raw = pytesseract.image_to_string(
+                        crop, lang=OCR_LANG,
+                        config=f'--psm {psm} -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+                    found = EPIC_RE.findall(re.sub(r'[^A-Z0-9]', '', raw.upper()))
+                    if found:
+                        fields['voterID'], fields['epic_conf'] = found[-1], 0.85
+                        break
+        except Exception as e:
+            _log(f'      EPIC re-OCR failed: {e}')
+    return fields
+
+
+# --------------------------------------------------------------------------
+# One page
+# --------------------------------------------------------------------------
+def _page_header_fields(words, config, grid_top):
+    """Booth centre / address boxes drawn on the page header (one value per page)."""
+    data = {}
+    template = config.get('pageTemplate') or {}
+    for key, box in template.items():
+        if not isinstance(box, dict):
+            continue
+        rect = (box.get('x', 0), box.get('y', 0), box.get('x', 0) + box.get('width', 0),
+                box.get('y', 0) + box.get('height', 0))
+        data[key] = TranslitHelper.clean_booth_info(_words_in_box(words, rect))
+
+    if not data.get('boothCenter') or not data.get('boothAddress'):
+        header = '\n'.join(line['text'] for line in _group_lines([w for w in words if w[3] <= grid_top]))
+        if header:
+            if not data.get('boothCenter'):
+                m = re.search(r'(?:Polling Station Name|Station Name)\s*[:\-]*\s*(.+)', header, re.I)
+                if m and len(m.group(1).strip()) > 5:
+                    data['boothCenter'] = TranslitHelper.clean_booth_info(m.group(1))
+            if not data.get('boothAddress'):
+                m = re.search(r'(?:Polling Station Address|Address of Polling Station)\s*[:\-]*\s*(.+)', header, re.I)
+                if m and len(m.group(1).strip()) > 5:
+                    data['boothAddress'] = TranslitHelper.clean_booth_info(m.group(1))
+    return data
+
+
+def _process_page(page_num, words, source, page_height, config, image_provider):
+    """
+    words -> voter records for one page.
+    image_provider() returns (PIL image, zoom) for targeted re-OCR, or None.
+    Safe to run in a worker thread when image_provider does not touch MuPDF.
+    """
+    from_ocr = source == 'ocr'
+    mode = config.get('performanceMode', 'balanced')
+    cell_template = config.get('cellTemplate') or {}
+    fields_cfg = dict(cell_template.get('fields') or {})
+    for legacy_key, key in (('voterIdBox', 'voterID'), ('photoBox', 'photo')):
+        if cell_template.get(legacy_key) and key not in fields_cfg:
+            fields_cfg[key] = cell_template[legacy_key]
+
+    col_bounds, row_bounds = _build_grid(config)
+    dy = _detect_row_shift(words, col_bounds, row_bounds)
+    if dy:
+        _log(f'   page {page_num + 1}: grid shifted {dy:+.0f}pt to fit the text')
+    rows_y = [r + dy for r in row_bounds]
+    ref_w, ref_h = col_bounds[1] - col_bounds[0], row_bounds[1] - row_bounds[0]
+
+    skip_top = float(config.get('skipHeaderHeight', 0) or 0)
+    skip_bottom = page_height - float(config.get('skipFooterHeight', 0) or 0)
+
+    cells = {}
+    n_rows, n_cols = len(rows_y) - 1, len(col_bounds) - 1
+    for w in words:
+        mx, my = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        c = bisect.bisect_right(col_bounds, mx) - 1
+        r = bisect.bisect_right(rows_y, my) - 1
+        if 0 <= c < n_cols and 0 <= r < n_rows:
+            cells.setdefault((r, c), []).append(w)
+
+    page_data = {
+        'prabhag': config.get('prabhag', ''), 'boothNo': config.get('boothNo', ''),
+        'boothName': config.get('boothName', ''), 'boothNameKannada': config.get('boothNameKannada', ''),
+    }
+    page_data.update(_page_header_fields(words, config, row_bounds[0]))
+
+    # Geometry + cleaned words of every cell that has text
+    geometry, cell_words = {}, {}
+    for (r, c), raw_words in cells.items():
+        cell = (col_bounds[c], rows_y[r], col_bounds[c + 1], rows_y[r + 1])
+        if cell[3] <= skip_top or cell[1] >= skip_bottom:
+            continue
+        scale = ((cell[2] - cell[0]) / ref_w if ref_w else 1.0, (cell[3] - cell[1]) / ref_h if ref_h else 1.0)
+        geometry[(r, c)] = (cell, scale)
+        cell_words[(r, c)] = _filter_cell_words(raw_words, cell, fields_cfg, scale, from_ocr)
+
+    image = None
+    lines_reread = 0
+    if from_ocr and mode != 'fast' and image_provider is not None and cell_words:
+        image = image_provider() or False
+        if image:
+            if mode == 'accurate':      # re-read every labelled line, not only the doubtful ones
+                pick = lambda line: _classify_line(line['text'])[0] is not None or bool(_parse_age(line['text']))
+            else:                       # house numbers: spacing between parts matters
+                pick = lambda line: _classify_line(line['text'])[0] == 'house' and any(
+                    ch.isdigit() for ch in _classify_line(line['text'])[1])
+            lines_reread = _refine_low_confidence_lines(cell_words, image[0], image[1], include=pick)
+
+    records, skipped, reocr_count = [], [], 0
+    for r in range(n_rows):
+        for c in range(n_cols):
+            if (r, c) not in geometry:
+                continue
+            cell, scale = geometry[(r, c)]
+            fields = _parse_cell(cell_words[(r, c)], cell, fields_cfg, scale, from_ocr)
+            if fields is None or not fields.get('is_voter'):
+                continue                                    # empty cell or not a voter box (e.g. summary page)
+
+            if _missing(fields) and mode != 'fast' and image_provider is not None:
+                if image is None:
+                    image = image_provider() or False
+                if image:
+                    reocr_count += 1
+                    fields = _reocr_cell(image[0], image[1], cell, fields_cfg, scale, fields)
+
+            if not fields.get('serialNo') and from_ocr and image_provider is not None:
+                if image is None:
+                    image = image_provider() or False
+                if image:
+                    fields['serialNo'] = _reocr_serial(image[0], image[1], cell, fields_cfg, scale)
+
+            record = {
+                'page': page_num + 1, 'row': r + 1, 'column': c + 1,
+                'voterID': fields['voterID'],
+                'name': fields['name'], 'nameEnglish': fields['name'], 'nameKannada': '',
+                'relationType': fields['relationType'],
+                'relativeName': fields['relativeName'], 'relativeNameEnglish': fields['relativeName'],
+                'relativeNameKannada': '',
+                'age': fields['age'],
+                'gender': fields['gender'], 'genderEnglish': fields['gender'],
+                'genderKannada': TranslitHelper.GENDER_KANNADA.get(fields['gender'], ''),
+                'houseNo': fields['houseNo'] or '-',
+                'serialNo': fields.get('serialNo', ''), 'assemblyNo': '', 'partNo': '',
+                'boothCenter': '', 'boothCenterKannada': '', 'boothAddress': '', 'boothAddressKannada': '',
+                'metadata': {
+                    'voter_id_confidence': round(fields.get('epic_conf', 0.0), 2),
+                    'text_confidence': round(fields.get('text_conf', 0.0) / 100.0, 2),
+                    'text_method': 'pdf_text_layer' if not from_ocr else 'ocr',
+                },
+            }
+            record.update(page_data)
+
+            lacking = [label for label, ok in (('Voter ID', len(record['voterID']) >= 10),
+                                               ('Name', len(record['name']) >= 2),
+                                               ('Relative Name', len(record['relativeName']) >= 2)) if not ok]
+            if lacking:
+                skipped.append({'page': page_num + 1, 'row': r + 1, 'column': c + 1,
+                                'reason': 'Missing ' + ', '.join(lacking),
+                                'text': fields.get('full_text', '')[:200]})
+                continue
+            records.append(record)
+
+    # A misread EPIC prefix (low OCR confidence only) is aligned with the page's
+    # dominant prefix. Confident reads and text-layer values are never changed.
+    if from_ocr:
+        prefixes = Counter(rec['voterID'][:3] for rec in records)
+        if prefixes:
+            dominant, count = prefixes.most_common(1)[0]
+            if count >= max(3, len(records) * 0.6):
+                for rec in records:
+                    pre = rec['voterID'][:3]
+                    if pre != dominant and rec['metadata']['voter_id_confidence'] < 0.7 \
+                            and sum(a != b for a, b in zip(pre, dominant)) == 1:
+                        rec['voterID'] = dominant + rec['voterID'][3:]
+
+    return {'page': page_num, 'records': records, 'skipped': skipped, 'source': source,
+            'reocr': reocr_count, 'lines_reread': lines_reread}
+
+
+def _ocr_and_process(page_num, img, zoom, page_height, config):
+    """Worker-thread job for a scanned page: one OCR pass, then parsing."""
+    words = _ocr_words(img, zoom, psm=11)
+    return _process_page(page_num, words, 'ocr', page_height, config, lambda: (img, zoom))
+
+
+# --------------------------------------------------------------------------
+# Kannada columns
+# --------------------------------------------------------------------------
+def _add_kannada(records):
+    names = set()
+    texts = set()
+    for rec in records:
+        names.update(v for v in (rec.get('name'), rec.get('relativeName')) if v)
+        texts.update(v for v in (rec.get('boothCenter'), rec.get('boothAddress')) if v)
+        if rec.get('boothName') and not rec.get('boothNameKannada'):
+            texts.add(rec['boothName'])                     # booth name typed in English only
+    name_map = TranslitHelper.transliterate_names(names)
+    text_map = TranslitHelper.translate_texts(texts)
+    for rec in records:
+        rec['nameKannada'] = name_map.get(rec.get('name'), '')
+        rec['relativeNameKannada'] = name_map.get(rec.get('relativeName'), '')
+        for key in ('boothCenter', 'boothAddress'):
+            value = rec.get(key, '')
+            rec[f'{key}English'] = value
+            rec[f'{key}Kannada'] = text_map.get(value, '') if value else ''
+        if rec.get('boothName') and not rec.get('boothNameKannada'):
+            rec['boothNameKannada'] = text_map.get(rec['boothName'], '') or ''
+    TranslitHelper.save_cache()
+
+
+class _KannadaWarmer:
+    """
+    Looks up the Kannada spelling of names in the background while pages are
+    still being read, so the Kannada step at the end finds them in the cache.
+    Names are sent in groups to keep the number of requests small.
+    """
+    GROUP = 150
+
+    def __init__(self):
+        self.enabled = TranslitHelper.translation_enabled()
+        self.pool = ThreadPoolExecutor(max_workers=1) if self.enabled else None
+        self.waiting = set()
+        self.seen = set()
+
+    def add(self, records, flush=False):
+        if not self.enabled:
+            return
+        for rec in records:
+            for value in (rec.get('name'), rec.get('relativeName')):
+                if value and value not in self.seen:
+                    self.seen.add(value)
+                    self.waiting.add(value)
+        if self.waiting and (flush or len(self.waiting) >= self.GROUP):
+            batch, self.waiting = self.waiting, set()
+            self.pool.submit(self._warm, batch)
+
+    @staticmethod
+    def _warm(names):
+        try:
+            TranslitHelper.warm_names(names)
+        except Exception as e:
+            _log(f'   Kannada look-up failed: {e}')
+
+    def finish(self):
+        if self.enabled:
+            self.add([], flush=True)
+            self.pool.shutdown(wait=True)
+
+
+# --------------------------------------------------------------------------
+# Public entry point
+# --------------------------------------------------------------------------
+def extract_grid_vertical(pdf_bytes, config, pdf_path=None, progress_cb=None):
+    """
+    Extract every voter from a PDF.
+
+    Args:
+        pdf_bytes:   PDF content (used when pdf_path is not given)
+        config:      extraction configuration sent by the frontend
+        pdf_path:    path of the PDF on disk (preferred, avoids a copy in memory)
+        progress_cb: optional callable(done_pages, total_pages, message)
+
+    Returns:
+        {'extracted_data': [records...], 'stats': {...}}
+    """
+    started = time.time()
+    config = dict(config or {})
+    mode = config.get('performanceMode', 'balanced')
+    for lower, upper in (('prabhag', 'Prabhag'), ('boothNo', 'BoothNo'), ('boothName', 'BoothName')):
+        config[lower] = config.get(lower) or config.get(upper) or ''
+
+    doc = fitz.open(pdf_path) if pdf_path else fitz.open(stream=pdf_bytes, filetype='pdf')
+    try:
+        total_pages = len(doc)
+        first = max(0, int(config.get('skipPagesStart', 0) or 0))
+        last = total_pages - max(0, int(config.get('skipPagesEnd', 0) or 0))
+        page_numbers = list(range(first, max(first, last)))
+        todo = len(page_numbers)
+
+        results = []
+        done = 0
+        lock = threading.Lock()
+
+        def report(message=None):
+            if progress_cb:
+                try:
+                    progress_cb(done, todo, message or f'Processed {done} of {todo} pages')
+                except Exception:
+                    pass
+
+        def collect(result):
+            nonlocal done
+            with lock:
+                results.append(result)
+                done += 1
+            report()
+
+        workers = get_worker_count()
+        pending = set()
+        warmer = _KannadaWarmer()
+
+        def finished_page(result):
+            warmer.add(result['records'])               # Kannada look-ups start while pages are still read
+            collect(result)
+
+        report(f'Reading {todo} pages')
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for page_num in page_numbers:
+                    page = doc[page_num]
+                    page_height = page.rect.height
+                    words = _text_layer_words(page)
+                    if _text_layer_usable(words):
+                        # Digital page: no OCR at all. Re-OCR of a broken cell stays on this thread.
+                        provider = (lambda p=page: _render_page(p, mode))
+                        finished_page(_process_page(page_num, words, 'text_layer', page_height, config, provider))
+                        continue
+
+                    img, zoom = _render_page(page, mode)
+                    pending.add(pool.submit(_ocr_and_process, page_num, img, zoom, page_height, config))
+                    del img
+                    # Keep only a bounded number of rendered pages in memory
+                    while len(pending) >= workers * 2:
+                        finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in finished:
+                            finished_page(fut.result())
+                while pending:
+                    finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in finished:
+                        finished_page(fut.result())
+        finally:
+            warmer.finish()                                 # never leave the look-up thread behind
+    finally:
+        doc.close()
+
+    extraction_seconds = time.time() - started
+
+    results.sort(key=lambda r: r['page'])
+    records = [rec for res in results for rec in res['records']]
+    skipped = [s for res in results for s in res['skipped']]
+    records.sort(key=lambda rec: (rec['page'], rec['row'], rec['column']))
+    serials_inferred = _repair_serials(records)
+
+    report('Converting names to Kannada')
+    kannada_started = time.time()
+    try:
+        _add_kannada(records)
+    except Exception as e:
+        print(f'Kannada conversion failed: {e}')
+    kannada_seconds = time.time() - kannada_started
+
+    total_seconds = time.time() - started
+    stats = {
+        'records_extracted': len(records),
+        'cells_processed': len(records) + len(skipped),
+        'cells_skipped': len(skipped),
+        'skipped_details': skipped[:200],
+        'pages_processed': todo,
+        'pages_text_layer': sum(1 for r in results if r['source'] == 'text_layer'),
+        'pages_ocr': sum(1 for r in results if r['source'] == 'ocr'),
+        'cells_reocr': sum(r['reocr'] for r in results),
+        'serials_missing': sum(1 for rec in records if not rec.get('serialNo')),
+        'serials_inferred': serials_inferred,
+        'lines_reread': sum(r['lines_reread'] for r in results),
+        'ocr_workers': get_worker_count(),
+        'read_time_seconds': round(extraction_seconds, 2),
+        'kannada_time_seconds': round(kannada_seconds, 2),
+        'extraction_time_seconds': round(total_seconds, 2),
+    }
+    print(f"Extraction: {len(records)} records from {todo} pages in {total_seconds:.1f}s "
+          f"(text layer: {stats['pages_text_layer']} pages, OCR: {stats['pages_ocr']} pages, "
+          f"skipped cells: {len(skipped)})")
+    return {'extracted_data': records, 'stats': stats}
 
 
 def test_tesseract():
-    """
-    Test if Tesseract is properly installed
-    """
+    """Check that Tesseract is installed and has the language data we need."""
     try:
-        version = pytesseract.get_tesseract_version()
-        print(f"Tesseract version: {version}")
-        
-        # Check available languages
+        print(f'Tesseract version: {pytesseract.get_tesseract_version()}')
         langs = pytesseract.get_languages()
-        print(f"Available languages: {langs}")
-        
-        if 'eng' not in langs:
-            print("WARNING: English language data not found")
-        if 'hin' not in langs:
-            print("WARNING: Hindi language data not found")
-        
+        print(f'Available languages: {langs}')
+        if OCR_LANG not in langs:
+            print(f"WARNING: language data '{OCR_LANG}' not found")
         return True
     except Exception as e:
-        print(f"Tesseract test failed: {str(e)}")
+        print(f'Tesseract test failed: {e}')
         return False
 
 
-if __name__ == "__main__":
-    # Test enhanced extraction modules
-    print("Testing Enhanced Extraction Modules...")
-    print("=" * 60)
-    
-    # Test Tesseract installation
-    print("\n1. Testing Tesseract OCR (fallback)...")
+if __name__ == '__main__':
     test_tesseract()
-    
-    # Test advanced modules
-    print("\n2. Testing Advanced Modules...")
-    
-    if ocr_processor_400dpi:
-        print("  OK: 400 DPI OCR Processor: Available ✓")
-    else:
-        print("  FAIL: 400 DPI OCR Processor: Not available")
-    
-    if photo_processor:
-        print("  OK: Photo Processor: Available")
-    else:
-        print("  FAIL: Photo Processor: Not available")
-    
-    if box_detector:
-        print("  OK: Box Detector: Available")
-    else:
-        print("  FAIL: Box Detector: Not available")
-    
-    if smart_detector:
-        print("  OK: Smart Detector: Available")
-    else:
-        print("  FAIL: Smart Detector: Not available")
-    
-    print("\n" + "=" * 60)
-    print("Ready for enhanced extraction!")
-    if ocr_processor_400dpi:
-        print("Strategy: 400 DPI Local OCR ✓")
-    else:
-        print("Strategy: Standard Tesseract OCR")
-    print("=" * 60)
+    print(f'OCR workers: {get_worker_count()}')

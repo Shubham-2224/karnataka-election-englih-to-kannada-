@@ -3,8 +3,8 @@ Background Task Manager
 Handles long-running extraction tasks asynchronously
 """
 
+import os
 import threading
-import time
 import logging
 from datetime import datetime
 from enum import Enum
@@ -58,11 +58,14 @@ class TaskManager:
     For production, consider using Celery or RQ
     """
     
-    def __init__(self, max_workers: int = 3):
+    def __init__(self, max_workers: int = 2):
         self.tasks: Dict[str, Task] = {}
         self.max_workers = max_workers
         self.active_workers = 0
         self.lock = threading.Lock()
+        # Each extraction already uses every CPU core, so only a few run at
+        # once; the rest wait their turn here.
+        self._slots = threading.Semaphore(max_workers)
         logger.info(f"TaskManager initialized with {max_workers} workers")
     
     def submit_task(self, task_id: str, task_type: str, func: Callable, *args, **kwargs) -> Task:
@@ -93,11 +96,8 @@ class TaskManager:
     
     def _execute_task(self, task: Task):
         """Execute task in background thread"""
+        self._slots.acquire()
         try:
-            # Wait if too many workers are active
-            while self.active_workers >= self.max_workers:
-                time.sleep(1)
-            
             with self.lock:
                 self.active_workers += 1
                 task.status = TaskStatus.PROCESSING
@@ -130,6 +130,7 @@ class TaskManager:
         finally:
             with self.lock:
                 self.active_workers -= 1
+            self._slots.release()
     
     def get_task(self, task_id: str) -> Optional[Task]:
         """Get task by ID"""
@@ -173,5 +174,5 @@ class TaskManager:
 
 
 # Global task manager instance
-task_manager = TaskManager(max_workers=3)
+task_manager = TaskManager(max_workers=max(1, int(os.getenv('MAX_BACKGROUND_WORKERS', '2'))))
 

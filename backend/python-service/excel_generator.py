@@ -9,6 +9,12 @@ import os
 from typing import List, Dict
 
 
+def _serial_value(serial):
+    """Serial number read from the PDF; a real number in Excel so the column sorts correctly."""
+    serial = str(serial or '').strip()
+    return int(serial) if serial.isdigit() else serial
+
+
 def generate_excel(data: List[Dict], output_path: str) -> bool:
     """
     Generate Excel file from extracted data
@@ -26,15 +32,11 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
         worksheet = workbook.active
         worksheet.title = 'Voter Data'
         
-        # Sorting logic remains for standard columns
-        pass
-        
         # Define base headers
         headers = [
             'Serial No', 
             'EPIC No', 
             'Name', 'Name (Kannada)',
-            'Relation Type', 
             'Relative Name', 'Relative Name (Kannada)',
             'House No', 
             'Gender', 
@@ -43,9 +45,7 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
             'Booth Address', 'Booth Address (Kannada)',
             'Part No', 'Booth No', 'Booth Name', 'Booth Name (Kannada)'
         ]
-        
-        pass
-        
+
         # Apply styling to headers
         header_font = Font(bold=True, size=12, color='FFFFFFFF')
         header_fill = PatternFill(start_color='FF4472C4', end_color='FF4472C4', fill_type='solid')
@@ -60,13 +60,10 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
             cell.fill = header_fill
             cell.alignment = header_alignment
             
-            # Set default widths for standard columns, then auto for images
             col_letter = get_column_letter(col_num)
-            if col_num <= 18: # 23 - 5 = 18 standard columns
-                standard_widths = [10, 15, 25, 25, 15, 25, 25, 10, 8, 8, 30, 30, 30, 30, 15, 15, 30, 30]
-                worksheet.column_dimensions[col_letter].width = standard_widths[col_num-1]
-            # Standard width for all remaining columns
-            worksheet.column_dimensions[col_letter].width = 25
+            standard_widths = [10, 15, 28, 28, 28, 28, 22, 9, 7, 40, 40, 40, 40, 12, 12, 30, 30]
+            worksheet.column_dimensions[col_letter].width = (
+                standard_widths[col_num - 1] if col_num <= len(standard_widths) else 25)
         
         # Define border style
         thin_border = Border(
@@ -87,17 +84,20 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
 
         data.sort(key=get_spatial_key)
 
+        light_gray = PatternFill(start_color='FFF2F2F2', end_color='FFF2F2F2', fill_type='solid')
+        top_aligned = Alignment(vertical='top')
+        worksheet.freeze_panes = 'A2'
+
         # Add data rows
         for index, record in enumerate(data):
             row_num = index + 2
             
             # Prepare row values in order
             row_values = [
-                index + 1, # Serial No: Auto-incrementing from 1
+                _serial_value(record.get('serialNo')),   # serial number as printed in the roll
                 record.get('voterID', ''),
                 record.get('name', ''),
                 record.get('nameKannada', ''),
-                record.get('relationType', ''),
                 record.get('relativeName', ''),
                 record.get('relativeNameKannada', ''),
                 record.get('houseNo', ''),
@@ -113,8 +113,6 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
                 record.get('boothNameKannada', '')
             ]
 
-            pass
-            
             # Write row
             worksheet.append(row_values)
             
@@ -122,12 +120,8 @@ def generate_excel(data: List[Dict], output_path: str) -> bool:
             for col_num in range(1, len(headers) + 1):
                 cell = worksheet.cell(row=row_num, column=col_num)
                 cell.border = thin_border
-                
-                cell.alignment = Alignment(vertical='top')
-
-                # Alternate row colors
-                if index % 2 == 0:
-                    light_gray = PatternFill(start_color='FFF2F2F2', end_color='FFF2F2F2', fill_type='solid')
+                cell.alignment = top_aligned
+                if index % 2 == 0:          # alternate row colours
                     cell.fill = light_gray
         
         # Save workbook

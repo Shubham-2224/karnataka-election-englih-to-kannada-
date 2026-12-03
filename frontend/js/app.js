@@ -16,7 +16,6 @@ const AppState = {
 // Initialize components
 const pdfViewer = new PDFViewer('pdfCanvas');
 const gridOverlay = new GridOverlay('overlayCanvas');
-const azureVisionIntegration = new AzureVisionIntegration(gridOverlay);
 
 // DOM Elements
 const elements = {
@@ -46,14 +45,19 @@ const elements = {
     btnTemplateMode: document.getElementById('btnTemplateMode'),
     btnApplyTemplate: document.getElementById('btnApplyTemplate'),
     templateStatus: document.getElementById('templateStatus'),
-    templateSelect: document.getElementById('templateSelect'), // NEW DROPDOWN
+    templateSelect: document.getElementById('templateSelect'),
+    btnSaveTemplate: document.getElementById('btnSaveTemplate'),
+    btnLoadTemplate: document.getElementById('btnLoadTemplate'),
+    templateFileInput: document.getElementById('templateFileInput'),
 
     // Extraction
     btnExtract: document.getElementById('btnExtract'),
     btnDownload: document.getElementById('btnDownload'),
-    extractPhotos: document.getElementById('extractPhotos'),
     performanceMode: document.getElementById('performanceMode'),
     extractionStatus: document.getElementById('extractionStatus'),
+    extractionProgress: document.getElementById('extractionProgress'),
+    extractionProgressBar: document.getElementById('extractionProgressBar'),
+    extractionProgressText: document.getElementById('extractionProgressText'),
 
     // Preview
     previewSection: document.getElementById('previewSection'),
@@ -110,6 +114,11 @@ function setupEventListeners() {
         });
     }
 
+    // Save / load the grid + template layout as a file
+    elements.btnSaveTemplate.addEventListener('click', handleSaveLayout);
+    elements.btnLoadTemplate.addEventListener('click', () => elements.templateFileInput.click());
+    elements.templateFileInput.addEventListener('change', handleLoadLayout);
+
     // Extraction
     elements.btnExtract.addEventListener('click', handleExtract);
     elements.btnDownload.addEventListener('click', handleDownload);
@@ -143,9 +152,9 @@ function handleGridRestored() {
     // Enable relevant buttons since grid exists
     elements.btnTemplateMode.disabled = false;
 
-    // Check if template is fully defined
+    // The grid alone is enough to extract; template boxes are optional
+    elements.btnExtract.disabled = false;
     if (gridOverlay.isTemplateComplete()) {
-        elements.btnExtract.disabled = false;
         elements.templateStatus.textContent = '✓ Template restored from storage';
         elements.templateStatus.classList.remove('hidden');
         elements.templateStatus.classList.add('success');
@@ -153,7 +162,7 @@ function handleGridRestored() {
     } else {
         // Grid exists but template incomplete
         elements.templateStatus.classList.remove('hidden');
-        elements.templateStatus.textContent = 'Grid restored. Please define template boxes.';
+        elements.templateStatus.textContent = 'Grid restored. Template boxes are optional.';
         elements.templateStatus.classList.add('info');
     }
 
@@ -255,8 +264,9 @@ function handleDrawGrid() {
     gridOverlay.drawGrid(rows, columns);
     showToast('Grid drawn! Drag any line to adjust spacing, drag corners to resize, or drag center to move.', 'success');
 
-    // Enable template mode button
+    // The grid is all that is needed; template boxes are optional
     elements.btnTemplateMode.disabled = false;
+    elements.btnExtract.disabled = false;
 }
 
 function handleClearGrid() {
@@ -288,10 +298,6 @@ function handleTemplateMode() {
 }
 
 function handleApplyTemplate() {
-    if (!gridOverlay.isTemplateComplete()) {
-        showToast('Please define both Voter ID and Photo boxes', 'error');
-        return;
-    }
 
     gridOverlay.disableTemplateMode();
     elements.btnTemplateMode.textContent = 'Template Defined ✓';
@@ -304,12 +310,57 @@ function handleApplyTemplate() {
     showToast('Template applied successfully!', 'success');
 }
 
-// Watch for template completion
+// Template boxes can be applied as soon as template mode is on
 setInterval(() => {
-    if (gridOverlay.templateMode && gridOverlay.isTemplateComplete()) {
+    if (gridOverlay.templateMode) {
         elements.btnApplyTemplate.disabled = false;
     }
 }, 500);
+
+// Save the current grid + boxes to a JSON file
+function handleSaveLayout() {
+    if (!gridOverlay.grid) {
+        showToast('Draw a grid first', 'error');
+        return;
+    }
+    gridOverlay.saveConfig();
+    const saved = localStorage.getItem('voter_grid_config');
+    if (!saved) {
+        showToast('Nothing to save', 'error');
+        return;
+    }
+    const blob = new Blob([saved], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'voter_grid_layout.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(link.href);
+    showToast('Layout saved to voter_grid_layout.json', 'success');
+}
+
+// Load a grid + boxes layout saved earlier
+async function handleLoadLayout(event) {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!AppState.pdfFile) {
+        showToast('Please upload a PDF first', 'error');
+        return;
+    }
+    try {
+        const config = JSON.parse(await file.text());
+        if (!config.grid || !config.grid.rows || !config.grid.columns) {
+            throw new Error('This file is not a saved layout');
+        }
+        localStorage.setItem('voter_grid_config', JSON.stringify(config));
+        gridOverlay.loadConfig();   // rescales to the current zoom and updates the UI
+        showToast('Layout loaded', 'success');
+    } catch (error) {
+        showToast('Could not load layout: ' + error.message, 'error');
+    }
+}
 
 // Extraction Handlers
 async function handleExtract() {
@@ -354,10 +405,9 @@ async function handleExtract() {
             boothName: elements.boothName.value.trim(),
             boothNameKannada: elements.boothNameKannada.value.trim(),
             grid: gridConfig,
-            cellTemplate: cellTemplate,
-            pageTemplate: gridOverlay.getPageTemplate(), // Include page template
-            extractPhotos: elements.extractPhotos.checked, // Photo extraction control
-            performanceMode: elements.performanceMode.value // Performance mode control
+            cellTemplate: cellTemplate || { fields: {} },   // boxes are optional
+            pageTemplate: gridOverlay.getPageTemplate() || {},
+            performanceMode: elements.performanceMode.value
         };
 
         console.log('Extraction Configuration (converted to PDF coordinates):', config);
@@ -366,10 +416,13 @@ async function handleExtract() {
         const configResult = await API.configureExtraction(config);
         AppState.configId = configResult.configId;
 
-        showLoading(true, 'Extracting data... This may take a few minutes.');
-
-        // Start extraction
-        const extractResult = await API.extractGrid(AppState.configId);
+        // Extraction runs in the background on the server; we poll for progress
+        showLoading(false);
+        elements.btnExtract.disabled = true;
+        setExtractionProgress(0, 'Starting extraction...');
+        const extractResult = await API.extractGrid(AppState.configId, setExtractionProgress);
+        setExtractionProgress(100, 'Done');
+        elements.btnExtract.disabled = false;
         AppState.excelId = extractResult.excelId;
         AppState.extractedData = extractResult.extractedData || [];  // Store extracted data
 
@@ -383,6 +436,11 @@ async function handleExtract() {
         const stats = extractResult.stats || {};
         const extractionTime = stats.extraction_time_seconds || 0;
         const cellsSkipped = stats.cells_skipped || 0;
+        const skippedList = (stats.skipped_details || []).slice(0, 15)
+            .map(s => `p${s.page} r${s.row} c${s.column}: ${escapeHtml(s.reason)}`).join('; ');
+        const sourceNote = stats.pages_text_layer
+            ? `${stats.pages_text_layer} page(s) read from the PDF text layer` + (stats.pages_ocr ? `, ${stats.pages_ocr} by OCR` : '')
+            : (stats.pages_ocr ? `${stats.pages_ocr} page(s) read by OCR (this PDF has no text layer)` : '');
 
         // Format time
         const timeFormatted = extractionTime > 60
@@ -401,7 +459,7 @@ async function handleExtract() {
             </div>
         `;
 
-        if (extractionTime > 0 || cellsSkipped > 0) {
+        if (extractionTime > 0 || cellsSkipped > 0 || sourceNote) {
             summaryHtml += `<div style="margin-top: 12px; padding: 12px; background: #f3f4f6; border-radius: 8px; font-size: 13px;">`;
 
             if (extractionTime > 0) {
@@ -413,11 +471,15 @@ async function handleExtract() {
                 `;
             }
 
+            if (sourceNote) {
+                summaryHtml += `<div style="color: #6b7280;">${sourceNote}</div>`;
+            }
+
             if (cellsSkipped > 0) {
                 summaryHtml += `
                     <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #e5e7eb;">
                         <span>⊘</span>
-                        <span style="color: #f59e0b;"><strong>Skipped:</strong> ${cellsSkipped} cells (no voter ID found)</span>
+                        <span style="color: #f59e0b;"><strong>Skipped:</strong> ${cellsSkipped} incomplete cells ${skippedList}</span>
                     </div>
                 `;
             }
@@ -445,12 +507,27 @@ async function handleExtract() {
     } catch (error) {
         console.error('Extraction error:', error);
         showLoading(false);
+        elements.btnExtract.disabled = false;
+        elements.extractionProgress.classList.add('hidden');
         if (error.message.includes('Failed to fetch') || error.message.includes('Cannot connect')) {
-            showToast('Cannot connect to server. Please ensure both Node.js and Python servers are running (START_SERVERS.bat)', 'error');
+            showToast('Cannot connect to server. Please ensure the Python server is running (START_SERVER.bat)', 'error');
         } else {
             showToast('Extraction failed: ' + error.message, 'error');
         }
     }
+}
+
+function setExtractionProgress(percent, message) {
+    elements.extractionProgress.classList.remove('hidden');
+    elements.extractionProgressBar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    elements.extractionProgressText.textContent = message ? `${message} (${percent}%)` : `${percent}%`;
+}
+
+// Extracted text goes into innerHTML, so it must be escaped
+function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function handleDownload() {
@@ -521,7 +598,7 @@ function showToast(message, type = 'info') {
 
     toast.innerHTML = `
         ${icons[type] || icons.info}
-        <div class="toast-message">${message}</div>
+        <div class="toast-message">${escapeHtml(message)}</div>
     `;
 
     elements.toastContainer.appendChild(toast);
@@ -555,7 +632,7 @@ function handlePreview() {
     // Populate stats
     const totalRecords = AppState.extractedData.length;
     const withVoterIds = AppState.extractedData.filter(r => r.voterID && r.voterID.trim()).length;
-    const withPhotos = AppState.extractedData.filter(r => r.image_base64 && r.image_base64.trim()).length;
+    const withHouse = AppState.extractedData.filter(r => r.houseNo && r.houseNo !== '-').length;
 
     elements.previewStats.innerHTML = `
         <div class="stat-item">
@@ -567,8 +644,8 @@ function handlePreview() {
             <span class="stat-label">Voter IDs Found</span>
         </div>
         <div class="stat-item">
-            <span class="stat-value">${withPhotos}</span>
-            <span class="stat-label">Photos Extracted</span>
+            <span class="stat-value">${withHouse}</span>
+            <span class="stat-label">With House No</span>
         </div>
     `;
 
@@ -578,30 +655,19 @@ function handlePreview() {
         const confidenceClass = getConfidenceClass(confidence);
         const confidencePercent = (confidence * 100).toFixed(0);
 
+        const cell = (value) => `<td>${escapeHtml(value) || '-'}</td>`;
         return `
             <tr>
                 <td>${index + 1}</td>
-                <td>${record.page || '-'}</td>
-                <td>${record.row || '-'}</td>
-                <td>${record.column || '-'}</td>
-                <td>${record.prabhag || '-'}</td>
-                <td>${record.boothNo || '-'}</td>
-                <td>${record.boothName || '-'}</td>
-                <td>${record.boothNameKannada || '-'}</td>
-                <td>${index + 1}</td>
-                <td class="voter-id-cell">${record.voterID || '<span class="no-data">No ID</span>'}</td>
-                <td>${record.name || '-'}</td>
-                <td>${record.nameKannada || '-'}</td>
-                <td>${record.relationType || '-'}</td>
-                <td>${record.relativeName || '-'}</td>
-                <td>${record.relativeNameKannada || '-'}</td>
-                <td>${record.houseNo || '-'}</td>
-                <td>${record.gender || '-'}</td>
-                <td>${record.age || '-'}</td>
-                <td>${record.boothCenter || '-'}</td>
-                <td>${record.boothCenterKannada || '-'}</td>
-                <td>${record.boothAddress || '-'}</td>
-                <td>${record.boothAddressKannada || '-'}</td>
+                ${cell(record.page)}${cell(record.row)}${cell(record.column)}
+                ${cell(record.prabhag)}${cell(record.boothNo)}${cell(record.boothName)}${cell(record.boothNameKannada)}
+                ${cell(record.serialNo)}
+                <td class="voter-id-cell">${escapeHtml(record.voterID) || '<span class="no-data">No ID</span>'}</td>
+                ${cell(record.name)}${cell(record.nameKannada)}
+                ${cell(record.relationType)}${cell(record.relativeName)}${cell(record.relativeNameKannada)}
+                ${cell(record.houseNo)}${cell(record.gender)}${cell(record.age)}
+                ${cell(record.boothCenter)}${cell(record.boothCenterKannada)}
+                ${cell(record.boothAddress)}${cell(record.boothAddressKannada)}
                 <td>
                     <span class="confidence-badge ${confidenceClass}">
                         ${confidencePercent}%

@@ -821,6 +821,19 @@ class OCRProcessor400DPI:
         # Clean anything that's not alphanumeric
         voter_id = re.sub(r'[^A-Z0-9]', '', voter_id.upper())
         
+        # Smart EPIC Isolation: If the string is long (merged with name), find the true EPIC number
+        if len(voter_id) > 10:
+            perfect_match = re.findall(r'[A-Z]{3}[0-9]{7}', voter_id)
+            if perfect_match:
+                voter_id = perfect_match[-1]
+            else:
+                fuzzy_match = re.findall(r'[A-Z]{2,4}[0-9]{6,8}', voter_id)
+                if fuzzy_match:
+                    match_str = fuzzy_match[-1]
+                    voter_id = match_str[-10:] if len(match_str) > 10 else match_str
+                else:
+                    voter_id = voter_id[-10:]
+        
         if len(voter_id) < 8:
             return voter_id
 
@@ -891,6 +904,14 @@ class OCRProcessor400DPI:
                     # Fallback for unmapped digits
                     corrections_made.append(f"Pos {i+1}: '{char}' → 'X' (unknown digit)")
                     corrected[i] = 'X'
+
+        # Guard: Check if the string actually resembles an EPIC (positions 3+ must have at least 3 digits or be an actual candidate)
+        # Never convert purely alphabetic words (like names) into fake voter IDs!
+        suffix_raw = voter_id[3:] if len(voter_id) > 3 else ""
+        digits_in_suffix = sum(1 for c in suffix_raw if c.isdigit())
+        if digits_in_suffix < 3:
+            # Not a voter ID (likely a name or word) - do not force into numbers
+            return voter_id
 
         # Phase 2: Ensure positions 4-10 are NUMBERS
         for i in range(3, min(10, len(corrected))):
